@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-/// Ascend AI color palette — dark-first, premium aesthetic.
+/// Taper color palette — dark-first.
 class AppColors {
   AppColors._();
 

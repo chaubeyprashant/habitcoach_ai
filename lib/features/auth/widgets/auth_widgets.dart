@@ -77,7 +77,7 @@ class AuthHeader extends StatelessWidget {
             ),
             borderRadius: BorderRadius.circular(20),
           ),
-          child: const Icon(Icons.rocket_launch, color: Colors.white, size: 36),
+          child: const Icon(Icons.trending_down, color: Colors.white, size: 36),
         ),
         const SizedBox(height: AppSpacing.lg),
         Text(

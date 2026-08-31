@@ -1,99 +1,96 @@
-# Ascend AI
+# Taper
 
-Your AI Life Companion — achieve any goal through AI coaching, analytics, habit tracking, accountability, and personalized planning.
+**Cut your screen time, one week at a time.**
 
-## Run
+Most people reach for their phone 5+ hours a day. Going cold turkey never
+sticks. Taper measures what you actually do, then lowers the bar by a few
+percent every week — and only on weeks you held the line.
+
+## How it works
+
+1. **Measure.** With Android's Usage access permission, Taper reads real
+   per-app foreground time. It also backfills the last ~7 days on first run,
+   so you get a true baseline immediately instead of waiting a week.
+2. **Taper.** Your daily target starts at your measured baseline and steps
+   down 5/10/15% per week depending on the pace you choose, floored at the
+   goal you set.
+3. **Hold, don't punish.** The target only drops on weeks you came in under
+   it on at least 4 of 7 days. A bad week repeats the same target rather than
+   piling on a harder one.
+
+## Running it
 
 ```bash
 flutter pub get
 flutter run
 ```
 
+```bash
+flutter test
+```
+
+## Platform support
+
+Automatic tracking is **Android only**. `UsageStatsManager` is the only public
+per-app usage API on any mobile platform; iOS keeps Screen Time behind the
+FamilyControls entitlement, which a normal app cannot read. On iOS the app
+falls back to manual daily entry and everything else works unchanged.
+
 ## Architecture
 
 ```
 lib/
-├── app.dart                 # Root MaterialApp
-├── main.dart                # Entry point + Hive init
-├── core/
-│   ├── constants/           # App & route constants
-│   ├── errors/              # Exception types
-│   ├── extensions/          # BuildContext & DateTime helpers
-│   ├── router/              # GoRouter + bottom nav shell
-│   ├── theme/               # Material 3 dark-first theme
-│   └── utils/               # Shared utilities
-├── models/                  # Data models + enums
+├── main.dart / app.dart      # Entry point, Hive/Firebase/notification init
+├── core/                     # Constants, router, theme, extensions, utils
+├── models/
+│   ├── screen_time.dart      # AppUsage, DayUsage, TaperPlan, WeeklyReview
+│   ├── session.dart          # PhoneFreeSession, OfflineActivity
+│   ├── user_profile.dart     # Reason for cutting back, coach tone, XP
+│   └── coach.dart            # CoachNote
 ├── services/
-│   ├── ai/                  # Abstract AI provider + coach logic
-│   └── storage/             # Hive local storage + Firebase stub
-├── repositories/            # Repository pattern (Hive-backed MVP)
-├── providers/               # Riverpod state management
-├── shared/widgets/          # Reusable UI components
-└── features/                # Feature screens (MVP)
-    ├── splash/
-    ├── onboarding/          # 5-step identity onboarding
-    ├── home/                # Goal card, mission, quick actions
-    ├── coach/               # AI coach insights
-    ├── chat/                # AI chat with context
-    ├── analytics/           # Success probability dashboard
-    ├── accountability/      # Evening check-in
-    ├── focus/               # Pomodoro deep work
-    ├── habits/
-    ├── journal/
-    ├── vision_board/
-    ├── roadmap/
-    ├── profile/
-    └── settings/
+│   ├── screen_time/
+│   │   ├── usage_stats_service.dart   # Platform channel to Android
+│   │   └── taper_service.dart         # Pure taper maths — fully unit tested
+│   ├── ai/                   # Coach wording, with on-device fallbacks
+│   ├── gamification/         # XP/streaks, all tied to being off the phone
+│   ├── notifications/        # Target nudges + evening recap
+│   ├── firebase/             # Auth-backed cloud backup
+│   └── storage/              # Hive, the source of truth
+├── repositories/             # ScreenTimeRepository, User, Session
+├── providers/                # Riverpod
+└── features/
+    ├── onboarding/           # Pitch → permission → your real number → plan
+    ├── today/                # Today's usage vs target, coach note, top apps
+    ├── trends/               # 7/30/90-day chart, this week vs last
+    ├── plan/                 # The taper: baseline → now → goal
+    ├── apps/                 # Full per-app breakdown
+    ├── session/              # Verified phone-free stretches
+    ├── profile/ settings/    # XP, achievements, nudges, tone, privacy
+    └── auth/ splash/ privacy/ feedback/
 ```
 
-## MVP Features
+### The native bridge
 
-- **5-step onboarding** — identity goal, deadline, skill level, daily hours, motivation
-- **AI roadmap generator** — long-term → monthly → weekly → daily → today's mission
-- **AI coach** — personalized daily messages based on streak, skips, and performance
-- **AI adaptation** — auto-adjusts roadmap after 3 consecutive skips
-- **Accountability check-in** — yes/partial/no with skip reason analysis
-- **Analytics dashboard** — consistency, success probability, predictions, weekly trends
-- **AI chat** — context-aware coach (mock AI for dev, swap to OpenAI/Claude)
-- **Deep work mode** — Pomodoro timer with session tracking
-- **Habits, journal, vision board, profile, settings**
+`android/app/src/main/kotlin/io/habitcoach/ai/UsageStatsBridge.kt` derives
+foreground time from `UsageStatsManager.queryEvents` (pairing
+`ACTIVITY_RESUMED`/`ACTIVITY_PAUSED`) rather than `queryUsageStats`, whose
+aggregated daily buckets over-report — they keep counting while an activity
+sits paused behind a dialog or with the screen off.
 
-## Firebase Setup
+`PACKAGE_USAGE_STATS` is a *special* permission: it is not granted by a
+runtime dialog. The user must flip a switch in Settings > Usage access, so the
+app re-checks the permission on resume rather than awaiting a callback.
 
-1. Create a Firebase project at [console.firebase.google.com](https://console.firebase.google.com)
-2. Install FlutterFire CLI: `dart pub global activate flutterfire_cli`
-3. Run `flutterfire configure` in the project root (generates `lib/firebase_options.dart` and platform config files)
-4. Enable **Email/Password** and **Google** sign-in under Firebase Console → Authentication → Sign-in method
-5. `FirebaseService.instance.init()` runs automatically in `main.dart`
-6. See `docs/firestore_schema.md` for collection structure
+## Privacy
 
-## AI Provider Setup
+Which apps you use, and for how long, **never leaves the device**. Cloud
+backup covers your plan, daily totals, and profile only — the per-app
+breakdown is explicitly stripped before upload
+(`FirestoreService.saveScreenTime`).
 
-Swap `MockAiProvider` in `AiService` for production:
+## Before shipping
 
-```dart
-// OpenAI
-AiService(provider: OpenAiProvider(apiKey: 'your-key'));
-
-// Claude
-AiService(provider: ClaudeAiProvider(apiKey: 'your-key'));
-```
-
-## Tech Stack
-
-- Flutter + Riverpod + Go Router + Flutter Hooks
-- Material 3 (dark-first) + Google Fonts + flutter_animate
-- Hive (local MVP) + Firebase (production sync)
-- fl_chart (analytics) + table_calendar (streak calendar)
-
-## Next Features
-
-- [x] Firebase Auth (email/password)
-- [ ] Firestore sync
-- [ ] Push & local notifications
-- [ ] Voice AI
-- [ ] Achievement system (XP, badges, levels)
-- [ ] GitHub-style streak calendar with real data
-- [ ] Weekly AI reports (Sunday)
-- [ ] Image upload for vision board
-- [ ] Friends & leaderboards
+- The hosted privacy policy at `kPrivacyPolicyUrl` still describes the
+  pre-pivot app and must be republished to match the in-app text.
+- Play Console listing, screenshots, and app title still say "HabitCoach AI".
+- The launcher icon (`assets/images/app_icon.png`) is still the old rocket.

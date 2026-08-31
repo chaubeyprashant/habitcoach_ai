@@ -58,7 +58,7 @@ class LoginScreen extends HookConsumerWidget {
         children: [
           const AuthHeader(
             title: 'Welcome back',
-            subtitle: 'Sign in to continue your journey',
+            subtitle: 'Sign in to pick your plan back up',
           ),
           if (!firebaseReady) ...[
             Card(

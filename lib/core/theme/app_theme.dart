@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'app_colors.dart';
 
-/// Material 3 theme configuration for Ascend AI.
+/// Material 3 theme configuration for Taper.
 class AppTheme {
   AppTheme._();
 

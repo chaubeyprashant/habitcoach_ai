@@ -1,13 +1,30 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Reads real per-app foreground time. This is a "special" permission:
+         it is not granted by a runtime dialog, the user must switch it on in
+         Settings > Usage access. The lint suppression is expected. -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- Pulled in by flutter_local_notifications but unused: the only
+         scheduled notification is the evening recap, which is inexact.
+         Both are Play-restricted permissions that would need written
+         justification, so they are stripped rather than declared. -->
+    <uses-permission
+        android:name="android.permission.SCHEDULE_EXACT_ALARM"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.USE_EXACT_ALARM"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.USE_FULL_SCREEN_INTENT"
+        tools:node="remove" />
     <application
-        android:label="HabitCoach AI"
+        android:label="Taper"
         android:name="${applicationName}"
         android:icon="@mipmap/launcher_icon">
         <!-- Disable Impeller to work around Mali GPU Vulkan allocation bugs (e.g. on Samsung A33) -->
@@ -48,6 +65,14 @@
 
          In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
     <queries>
+        <!-- Android 11+ filters both package metadata and usage stats to
+             packages we can "see". Declaring launchable apps lets us resolve
+             names and icons for the apps we report on, without needing the
+             QUERY_ALL_PACKAGES declaration Play requires. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN"/>
+            <category android:name="android.intent.category.LAUNCHER"/>
+        </intent>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>

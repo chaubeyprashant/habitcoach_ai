@@ -1,59 +1,31 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'dart:typed_data';
 
-import '../models/accountability.dart';
-import '../models/goal.dart';
-import '../models/habit.dart';
+import '../models/coach.dart';
+import '../models/gamification.dart';
+import '../models/screen_time.dart';
+import '../models/session.dart';
 import '../models/user_profile.dart';
 import '../repositories/repositories.dart';
 import '../repositories/screen_time_repository.dart';
-import '../repositories/task_repository.dart';
-import '../models/scheduled_task.dart';
-import '../models/screen_time.dart';
 import '../services/ai/ai_service.dart';
 import '../services/ai/gemini_config.dart';
 import '../services/feedback/feedback_service.dart';
 import '../services/firebase/firestore_service.dart';
 import '../services/firebase/user_sync_service.dart';
 import '../services/gamification/gamification_service.dart';
+import '../services/screen_time/taper_service.dart';
 import '../services/storage/hive_service.dart';
-import '../models/gamification.dart';
 
-// Services
+// ── Services ───────────────────────────────────────────────────────────────
+
 final hiveServiceProvider = Provider<HiveService>((ref) => HiveService.instance);
 
-final aiServiceProvider = Provider<AiService>((ref) {
-  return AiService();
-});
+final taperServiceProvider = Provider<TaperService>((ref) => const TaperService());
 
-final taskRepositoryProvider = Provider<TaskRepository>((ref) {
-  return TaskRepository(
-    hive: ref.watch(hiveServiceProvider),
-    sync: ref.watch(userSyncServiceProvider),
-  );
-});
-
-final screenTimeRepositoryProvider = Provider<ScreenTimeRepository>((ref) {
-  return ScreenTimeRepository(
-    hive: ref.watch(hiveServiceProvider),
-    sync: ref.watch(userSyncServiceProvider),
-  );
-});
-
-final geminiConfiguredProvider = FutureProvider<bool>((ref) async {
-  return GeminiConfig.isConfigured;
-});
+final aiServiceProvider = Provider<AiService>((ref) => AiService());
 
 final feedbackServiceProvider = Provider<FeedbackService>((ref) {
   return FeedbackService();
-});
-
-final gamificationServiceProvider = Provider<GamificationService>((ref) {
-  return GamificationService(hive: ref.watch(hiveServiceProvider));
-});
-
-final achievementsProvider = Provider<List<Achievement>>((ref) {
-  return ref.watch(gamificationServiceProvider).getAllAchievements();
 });
 
 final firestoreServiceProvider = Provider<FirestoreService>((ref) {
@@ -67,7 +39,20 @@ final userSyncServiceProvider = Provider<UserSyncService>((ref) {
   );
 });
 
-// Repositories
+final gamificationServiceProvider = Provider<GamificationService>((ref) {
+  return GamificationService(hive: ref.watch(hiveServiceProvider));
+});
+
+final achievementsProvider = Provider<List<Achievement>>((ref) {
+  return ref.watch(gamificationServiceProvider).getAllAchievements();
+});
+
+final geminiConfiguredProvider = FutureProvider<bool>((ref) async {
+  return GeminiConfig.isConfigured;
+});
+
+// ── Repositories ───────────────────────────────────────────────────────────
+
 final userRepositoryProvider = Provider<UserRepository>((ref) {
   return UserRepository(
     hive: ref.watch(hiveServiceProvider),
@@ -75,45 +60,24 @@ final userRepositoryProvider = Provider<UserRepository>((ref) {
   );
 });
 
-final goalRepositoryProvider = Provider<GoalRepository>((ref) {
-  return GoalRepository(
-    hive: ref.watch(hiveServiceProvider),
-    ai: ref.watch(aiServiceProvider),
-    sync: ref.watch(userSyncServiceProvider),
-  );
-});
-
-final accountabilityRepositoryProvider =
-    Provider<AccountabilityRepository>((ref) {
-  return AccountabilityRepository(
+final screenTimeRepositoryProvider = Provider<ScreenTimeRepository>((ref) {
+  return ScreenTimeRepository(
     hive: ref.watch(hiveServiceProvider),
     sync: ref.watch(userSyncServiceProvider),
+    taper: ref.watch(taperServiceProvider),
   );
 });
 
-final analyticsRepositoryProvider = Provider<AnalyticsRepository>((ref) {
-  return AnalyticsRepository(
-    hive: ref.watch(hiveServiceProvider),
-    ai: ref.watch(aiServiceProvider),
-  );
-});
-
-final habitRepositoryProvider = Provider<HabitRepository>((ref) {
-  return HabitRepository(
+final sessionRepositoryProvider = Provider<SessionRepository>((ref) {
+  return SessionRepository(
     hive: ref.watch(hiveServiceProvider),
     sync: ref.watch(userSyncServiceProvider),
+    screenTime: ref.watch(screenTimeRepositoryProvider),
   );
 });
 
-final journalRepositoryProvider = Provider<JournalRepository>((ref) {
-  return JournalRepository(
-    hive: ref.watch(hiveServiceProvider),
-    ai: ref.watch(aiServiceProvider),
-    sync: ref.watch(userSyncServiceProvider),
-  );
-});
+// ── User profile ───────────────────────────────────────────────────────────
 
-// User Profile State
 final userProfileProvider =
     StateNotifierProvider<UserProfileNotifier, AsyncValue<UserProfile?>>((ref) {
   return UserProfileNotifier(ref.watch(userRepositoryProvider));
@@ -128,7 +92,6 @@ class UserProfileNotifier extends StateNotifier<AsyncValue<UserProfile?>> {
 
   Future<void> load() async {
     if (!mounted) return;
-    state = const AsyncValue.loading();
     final profile = await _repo.getProfile();
     if (!mounted) return;
     state = AsyncValue.data(profile);
@@ -141,157 +104,16 @@ class UserProfileNotifier extends StateNotifier<AsyncValue<UserProfile?>> {
   }
 
   Future<void> completeOnboarding(UserProfile profile) async {
-    final updated = profile.copyWith(
-      onboardingComplete: true,
-      createdAt: DateTime.now(),
-    );
-    await save(updated);
-  }
-}
-
-// Roadmap State
-final roadmapProvider =
-    StateNotifierProvider<RoadmapNotifier, AsyncValue<Roadmap?>>((ref) {
-  return RoadmapNotifier(ref.watch(goalRepositoryProvider));
-});
-
-class RoadmapNotifier extends StateNotifier<AsyncValue<Roadmap?>> {
-  RoadmapNotifier(this._repo) : super(const AsyncValue.loading()) {
-    load();
-  }
-
-  final GoalRepository _repo;
-
-  Future<void> load() async {
-    if (!mounted) return;
-    state = const AsyncValue.loading();
-    final roadmap = await _repo.getRoadmap();
-    if (!mounted) return;
-    state = AsyncValue.data(roadmap);
-  }
-
-  Future<Roadmap> generate(UserProfile profile) async {
-    if (!mounted) return Future.error(StateError('Notifier disposed'));
-    state = const AsyncValue.loading();
-    final roadmap = await _repo.generateRoadmap(profile);
-    if (!mounted) return roadmap;
-    state = AsyncValue.data(roadmap);
-    return roadmap;
-  }
-
-  Future<void> completeMission(String missionId) async {
-    final updated = await _repo.completeMission(missionId);
-    if (!mounted) return;
-    state = AsyncValue.data(updated);
-  }
-}
-
-// Analytics State
-final analyticsProvider =
-    FutureProvider<AnalyticsSnapshot>((ref) async {
-  final profile = ref.watch(userProfileProvider).valueOrNull;
-  if (profile == null) {
-    return const AnalyticsSnapshot(
-      consistencyPercent: 0,
-      successProbability: 50,
-      goalCompletionPercent: 0,
-      averageDailyHours: 0,
-      focusScore: 0,
-      currentStreak: 0,
-      recoveryScore: 100,
-      missedDays: 0,
-      weeklyTrend: [0, 0, 0, 0, 0, 0, 0],
-      monthlyTrend: [],
-    );
-  }
-  return ref.watch(analyticsRepositoryProvider).getSnapshot(profile);
-});
-
-// Coach Message State
-final coachMessageProvider =
-    FutureProvider<CoachMessage>((ref) async {
-  final profile = ref.watch(userProfileProvider).valueOrNull;
-  if (profile == null) {
-    return CoachMessage(
-      id: '0',
-      message: 'Welcome to Ascend AI. Let\'s begin your transformation.',
-      type: CoachMessageType.motivation,
-      timestamp: DateTime.now(),
-    );
-  }
-
-  final accountability = ref.watch(accountabilityRepositoryProvider);
-  final records = await accountability.getRecords();
-  final analytics = await ref.watch(analyticsRepositoryProvider).getSnapshot(profile);
-  final ai = ref.watch(aiServiceProvider);
-
-  return ai.generateCoachMessage(
-    profile: profile,
-    analytics: analytics,
-    skippedYesterday: accountability.skippedYesterday(records),
-    daysBehind: _calculateDaysBehind(profile, records),
-  );
-});
-
-int _calculateDaysBehind(UserProfile profile, List<AccountabilityRecord> records) {
-  final expectedDays =
-      DateTime.now().difference(profile.createdAt ?? DateTime.now()).inDays;
-  final completed =
-      records.where((r) => r.status == MissionStatus.yes).length;
-  return (expectedDays - completed).clamp(0, 365);
-}
-
-// Habits State
-final habitsProvider =
-    StateNotifierProvider<HabitsNotifier, AsyncValue<List<Habit>>>((ref) {
-  return HabitsNotifier(
-    ref.watch(habitRepositoryProvider),
-    ref.watch(gamificationServiceProvider),
-    ref.watch(userRepositoryProvider),
-  );
-});
-
-class HabitsNotifier extends StateNotifier<AsyncValue<List<Habit>>> {
-  HabitsNotifier(this._repo, this._gamification, this._userRepo)
-      : super(const AsyncValue.loading()) {
-    load();
-  }
-
-  final HabitRepository _repo;
-  final GamificationService _gamification;
-  final UserRepository _userRepo;
-
-  Future<void> load() async {
-    if (!mounted) return;
-    state = const AsyncValue.loading();
-    final habits = await _repo.getHabits();
-    if (!mounted) return;
-    state = AsyncValue.data(habits);
-  }
-
-  Future<GamificationResult> toggle(String habitId) async {
-    final habits = state.valueOrNull ?? await _repo.getHabits();
-    final habit = habits.firstWhere((h) => h.id == habitId);
-    final wasCompleted = habit.isCompletedToday;
-
-    await _repo.toggleHabit(habitId);
-    await load();
-
-    if (!mounted || wasCompleted) return const GamificationResult();
-
-    final updatedHabits = state.valueOrNull ?? [];
-    final profile = await _userRepo.getProfile();
-    if (!mounted) return const GamificationResult();
-
-    return _gamification.processHabitCompletion(
-      profile: profile,
-      habits: updatedHabits,
-      completed: true,
+    await save(
+      profile.copyWith(
+        onboardingComplete: true,
+        createdAt: profile.createdAt ?? DateTime.now(),
+      ),
     );
   }
 }
 
-// Onboarding draft state
+/// Draft profile built up across onboarding steps.
 final onboardingDraftProvider =
     StateNotifierProvider<OnboardingDraftNotifier, UserProfile?>((ref) {
   return OnboardingDraftNotifier();
@@ -305,176 +127,319 @@ class OnboardingDraftNotifier extends StateNotifier<UserProfile?> {
   void reset() => state = null;
 }
 
-// Timetable / scheduled tasks
-final timetableProvider =
-    StateNotifierProvider<TimetableNotifier, AsyncValue<List<ScheduledTask>>>((ref) {
-  return TimetableNotifier(
-    ref.watch(taskRepositoryProvider),
+// ── Screen time ────────────────────────────────────────────────────────────
+
+/// Everything the home screen needs, resolved in one place so the UI never
+/// has to stitch together four separate async values.
+class ScreenTimeState {
+  const ScreenTimeState({
+    required this.plan,
+    required this.today,
+    required this.history,
+    required this.hasPermission,
+    required this.isTrackingSupported,
+    this.pendingReview,
+  });
+
+  final TaperPlan plan;
+  final DayUsage today;
+  final List<DayUsage> history;
+  final bool hasPermission;
+  final bool isTrackingSupported;
+
+  /// A step-down or hold the user hasn't been told about yet.
+  final WeeklyReview? pendingReview;
+
+  int get usedMinutes => today.totalMinutes;
+
+  int? get targetMinutes => today.targetMinutes;
+
+  bool get hasTarget => today.hasTarget;
+
+  int get remainingMinutes =>
+      hasTarget ? (targetMinutes! - usedMinutes).clamp(0, targetMinutes!) : 0;
+
+  /// 0-100 for the ring. Over-target days clamp at 100 and recolour rather
+  /// than overflowing the arc.
+  double get percentUsed =>
+      hasTarget ? (usedMinutes / targetMinutes! * 100).clamp(0, 100) : 0;
+
+  bool get isOverTarget => hasTarget && usedMinutes > targetMinutes!;
+
+  /// True when we can't measure anything and have nothing stored.
+  bool get needsSetup => !hasPermission && history.isEmpty;
+}
+
+final screenTimeProvider =
+    StateNotifierProvider<ScreenTimeNotifier, AsyncValue<ScreenTimeState>>(
+        (ref) {
+  return ScreenTimeNotifier(
+    ref.watch(screenTimeRepositoryProvider),
     ref.watch(gamificationServiceProvider),
     ref.watch(userRepositoryProvider),
   );
 });
 
-class TimetableNotifier extends StateNotifier<AsyncValue<List<ScheduledTask>>> {
-  TimetableNotifier(this._repo, this._gamification, this._userRepo)
+class ScreenTimeNotifier extends StateNotifier<AsyncValue<ScreenTimeState>> {
+  ScreenTimeNotifier(this._repo, this._gamification, this._userRepo)
       : super(const AsyncValue.loading()) {
     load();
   }
 
-  final TaskRepository _repo;
+  final ScreenTimeRepository _repo;
   final GamificationService _gamification;
   final UserRepository _userRepo;
 
+  /// Rewards produced by the last load, for the UI to show once.
+  GamificationResult? lastRewards;
+
   Future<void> load() async {
     if (!mounted) return;
-    state = const AsyncValue.loading();
-    await _repo.ensureTaskNotifications();
-    await _repo.markMissedTasks();
-    final tasks = await _repo.getTodayTasks();
-    if (!mounted) return;
-    state = AsyncValue.data(tasks);
-  }
-
-  Future<void> addTask(ScheduledTask task) async {
-    await _repo.addTask(task);
-    await load();
-  }
-
-  Future<void> deleteTask(String id) async {
-    await _repo.deleteTask(id);
-    await load();
-  }
-
-  Future<GamificationResult> markComplete(String taskId) async {
-    final tasks = state.valueOrNull ?? await _repo.getTodayTasks();
-    final task = tasks.cast<ScheduledTask?>().firstWhere(
-          (t) => t?.id == taskId,
-          orElse: () => null,
-        );
-    if (task == null || task.status == TaskStatus.verified) {
-      return const GamificationResult();
-    }
-    if (!task.canMarkComplete) {
-      return GamificationResult(messages: [task.availabilityMessage]);
-    }
-
-    await _repo.markComplete(taskId);
-    await load();
-
-    final profile = await _userRepo.getProfile();
-    if (!mounted) return const GamificationResult();
-
-    return _gamification.processTaskCompletion(
-      profile: profile,
-      includeBase: true,
-      includePhotoBonus: false,
-    );
-  }
-
-  Future<({ScheduledTask task, GamificationResult rewards})> verifyTask({
-    required String taskId,
-    required List<int> imageBytes,
-    required String photoPath,
-  }) async {
-    final tasks = state.valueOrNull ?? await _repo.getTodayTasks();
-    final task = tasks.cast<ScheduledTask?>().firstWhere(
-          (t) => t?.id == taskId,
-          orElse: () => null,
-        );
-    if (task == null) {
-      throw StateError('Task not found');
-    }
-    if (!task.hasStarted) {
-      throw StateError(task.availabilityMessage);
-    }
-
-    final wasVerified = task.status == TaskStatus.verified;
-    final hadPhotoBonus = task.photoPath != null;
-
-    final updated = await _repo.verifyWithPhoto(
-      taskId: taskId,
-      imageBytes: Uint8List.fromList(imageBytes),
-      photoPath: photoPath,
-    );
-    await load();
-
-    if (updated.status != TaskStatus.verified || hadPhotoBonus) {
-      return (task: updated, rewards: const GamificationResult());
-    }
-
-    final profile = await _userRepo.getProfile();
-    if (!mounted) {
-      return (task: updated, rewards: const GamificationResult());
-    }
-
-    final rewards = await _gamification.processTaskCompletion(
-      profile: profile,
-      includeBase: !wasVerified,
-      includePhotoBonus: true,
-    );
-    return (task: updated, rewards: rewards);
-  }
-
-  Future<void> generateFromProfile(UserProfile profile) async {
-    if (!mounted) return;
-    state = const AsyncValue.loading();
     try {
-      await _repo.generateFromProfile(profile);
-      await load();
+      final hasPermission = await _repo.hasTrackingPermission();
+
+      // Order matters: refresh today first so the review sees today's
+      // number, then review, then re-read history.
+      await _repo.refreshToday();
+      final review = await _repo.runReviewIfDue();
+      final today = await _repo.refreshToday();
+
+      final plan = _repo.getPlan();
+      final history = _repo.getHistory();
+
+      final rewards = await _settleRewards(plan, history, review);
+
+      if (!mounted) return;
+      lastRewards = rewards;
+      state = AsyncValue.data(
+        ScreenTimeState(
+          plan: plan,
+          today: today,
+          history: history,
+          hasPermission: hasPermission,
+          isTrackingSupported: _repo.isAutoTrackingSupported,
+          pendingReview: _repo.isReviewUnseen(review) ? review : null,
+        ),
+      );
     } catch (e, stack) {
       if (!mounted) return;
       state = AsyncValue.error(e, stack);
-      rethrow;
     }
   }
+
+  /// Hand out anything earned since the last open: yesterday's result and
+  /// the weekly step-down.
+  Future<GamificationResult?> _settleRewards(
+    TaperPlan plan,
+    List<DayUsage> history,
+    WeeklyReview review,
+  ) async {
+    final profile = await _userRepo.getProfile();
+    if (profile == null) return null;
+
+    final daily = await _gamification.settleCompletedDays(
+      profile: profile,
+      history: history,
+      plan: plan,
+    );
+
+    if (review.outcome != WeeklyOutcome.steppedDown) {
+      return daily.hasRewards ? daily : null;
+    }
+
+    final refreshed = await _userRepo.getProfile();
+    final step = await _gamification.processStepDown(
+      profile: refreshed,
+      review: review,
+      history: history,
+    );
+
+    if (!daily.hasRewards) return step.hasRewards ? step : null;
+    if (!step.hasRewards) return daily;
+
+    return GamificationResult(
+      xpEarned: daily.xpEarned + step.xpEarned,
+      leveledUp: daily.leveledUp || step.leveledUp,
+      newLevel: step.newLevel > daily.newLevel ? step.newLevel : daily.newLevel,
+      newAchievements: [...daily.newAchievements, ...step.newAchievements],
+      streakUpdated: daily.streakUpdated,
+      currentStreak: daily.currentStreak,
+      messages: [...daily.messages, ...step.messages],
+    );
+  }
+
+  /// Cheap refresh for app-resume: re-reads today's number without rerunning
+  /// the weekly review or handing out rewards.
+  Future<void> refreshUsageOnly() async {
+    if (!mounted) return;
+    final current = state.valueOrNull;
+    if (current == null) return load();
+
+    final hasPermission = await _repo.hasTrackingPermission();
+    final today = await _repo.refreshToday();
+    if (!mounted) return;
+
+    state = AsyncValue.data(
+      ScreenTimeState(
+        plan: current.plan,
+        today: today,
+        history: _repo.getHistory(),
+        hasPermission: hasPermission,
+        isTrackingSupported: current.isTrackingSupported,
+        pendingReview: current.pendingReview,
+      ),
+    );
+  }
+
+  Future<void> savePlan(TaperPlan plan) async {
+    await _repo.savePlan(plan);
+    await load();
+  }
+
+  Future<void> startPlan({
+    required int estimatedBaselineMinutes,
+    required int goalMinutes,
+    required TaperPace pace,
+  }) async {
+    await _repo.startPlan(
+      estimatedBaselineMinutes: estimatedBaselineMinutes,
+      goalMinutes: goalMinutes,
+      pace: pace,
+    );
+    await load();
+  }
+
+  Future<void> logManualMinutes(int minutes) async {
+    await _repo.logManualMinutes(minutes);
+    await load();
+  }
+
+  Future<int> backfill() async {
+    final imported = await _repo.backfillHistory();
+    await load();
+    return imported;
+  }
+
+  Future<void> dismissReview() async {
+    await _repo.markReviewSeen();
+    final current = state.valueOrNull;
+    if (current == null || !mounted) return;
+    state = AsyncValue.data(
+      ScreenTimeState(
+        plan: current.plan,
+        today: current.today,
+        history: current.history,
+        hasPermission: current.hasPermission,
+        isTrackingSupported: current.isTrackingSupported,
+      ),
+    );
+  }
+
+  void clearRewards() => lastRewards = null;
 }
 
-// Screen time
-final screenTimeProvider =
-    StateNotifierProvider<ScreenTimeNotifier, AsyncValue<ScreenTimeState>>((ref) {
-  return ScreenTimeNotifier(ref.watch(screenTimeRepositoryProvider));
+/// Live permission check, invalidated when the user comes back from Settings.
+final trackingPermissionProvider = FutureProvider<bool>((ref) async {
+  return ref.watch(screenTimeRepositoryProvider).hasTrackingPermission();
 });
 
-class ScreenTimeState {
-  const ScreenTimeState({
-    required this.goal,
-    this.todayLog,
-  });
+final nudgeSettingsProvider =
+    StateNotifierProvider<NudgeSettingsNotifier, NudgeSettings>((ref) {
+  return NudgeSettingsNotifier(ref.watch(screenTimeRepositoryProvider));
+});
 
-  final ScreenTimeGoal goal;
-  final ScreenTimeLog? todayLog;
-
-  int get usedMinutes => todayLog?.minutesUsed ?? 0;
-  int get remainingMinutes =>
-      (goal.dailyLimitMinutes - usedMinutes).clamp(0, goal.dailyLimitMinutes);
-  double get percentUsed => goal.dailyLimitMinutes == 0
-      ? 0
-      : (usedMinutes / goal.dailyLimitMinutes * 100).clamp(0, 100);
-}
-
-class ScreenTimeNotifier extends StateNotifier<AsyncValue<ScreenTimeState>> {
-  ScreenTimeNotifier(this._repo) : super(const AsyncValue.loading()) {
-    load();
-  }
+class NudgeSettingsNotifier extends StateNotifier<NudgeSettings> {
+  NudgeSettingsNotifier(this._repo) : super(_repo.getNudgeSettings());
 
   final ScreenTimeRepository _repo;
 
-  Future<void> load() async {
-    if (!mounted) return;
-    state = const AsyncValue.loading();
-    final goal = await _repo.getGoal();
-    final today = await _repo.getTodayLog();
-    if (!mounted) return;
-    state = AsyncValue.data(ScreenTimeState(goal: goal, todayLog: today));
+  Future<void> save(NudgeSettings settings) async {
+    state = settings;
+    await _repo.saveNudgeSettings(settings);
+  }
+}
+
+// ── Coach ──────────────────────────────────────────────────────────────────
+
+final coachNoteProvider = FutureProvider<CoachNote>((ref) async {
+  final screenTime = ref.watch(screenTimeProvider).valueOrNull;
+  final profile = ref.watch(userProfileProvider).valueOrNull;
+
+  if (screenTime == null || profile == null) {
+    return CoachNote(
+      message: 'Setting things up.',
+      type: CoachNoteType.neutral,
+      createdAt: DateTime.now(),
+    );
   }
 
-  Future<void> saveGoal(ScreenTimeGoal goal) async {
-    await _repo.saveGoal(goal);
-    await load();
+  return ref.watch(aiServiceProvider).dailyNote(
+        profile: profile,
+        plan: screenTime.plan,
+        today: screenTime.today,
+        history: screenTime.history,
+        review: screenTime.pendingReview,
+      );
+});
+
+final appInsightProvider = FutureProvider<String>((ref) async {
+  final screenTime = ref.watch(screenTimeProvider).valueOrNull;
+  if (screenTime == null) return '';
+
+  return ref.watch(aiServiceProvider).appInsight(
+        apps: screenTime.today.apps,
+        totalMinutes: screenTime.today.totalMinutes,
+        targetMinutes: screenTime.today.targetMinutes,
+      );
+});
+
+// ── Phone-free sessions ────────────────────────────────────────────────────
+
+final sessionsProvider =
+    StateNotifierProvider<SessionsNotifier, List<PhoneFreeSession>>((ref) {
+  return SessionsNotifier(
+    ref.watch(sessionRepositoryProvider),
+    ref.watch(gamificationServiceProvider),
+    ref.watch(userRepositoryProvider),
+    ref.watch(screenTimeRepositoryProvider),
+  );
+});
+
+class SessionsNotifier extends StateNotifier<List<PhoneFreeSession>> {
+  SessionsNotifier(this._repo, this._gamification, this._userRepo, this._screenTime)
+      : super(_repo.getSessions());
+
+  final SessionRepository _repo;
+  final GamificationService _gamification;
+  final UserRepository _userRepo;
+  final ScreenTimeRepository _screenTime;
+
+  PhoneFreeSession start({required int minutes, String? activityTitle}) {
+    return _repo.start(minutes: minutes, activityTitle: activityTitle);
   }
 
-  Future<void> logMinutes(int minutes) async {
-    await _repo.logMinutes(minutes: minutes);
-    await load();
+  Future<({PhoneFreeSession session, GamificationResult rewards})> finish(
+    PhoneFreeSession session, {
+    required bool completed,
+  }) async {
+    final finished = await _repo.finish(session, completed: completed);
+    state = _repo.getSessions();
+
+    if (!completed) {
+      return (session: finished, rewards: const GamificationResult());
+    }
+
+    final profile = await _userRepo.getProfile();
+    final rewards = await _gamification.processPhoneFreeSession(
+      profile: profile,
+      session: finished,
+      allSessions: state,
+      history: _screenTime.getHistory(),
+      plan: _screenTime.getPlan(),
+    );
+
+    return (session: finished, rewards: rewards);
   }
+
+  int get totalMinutes => _repo.totalPhoneFreeMinutes();
 }

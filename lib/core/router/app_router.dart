@@ -2,32 +2,24 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../constants/route_paths.dart';
-import '../../features/accountability/accountability_screen.dart';
-import '../../features/analytics/analytics_screen.dart';
+import '../../features/apps/apps_screen.dart';
 import '../../features/auth/forgot_password_screen.dart';
 import '../../features/auth/login_screen.dart';
 import '../../features/auth/signup_screen.dart';
-import '../../features/chat/chat_screen.dart';
-import '../../features/coach/coach_screen.dart';
 import '../../features/feedback/feedback_screen.dart';
-import '../../features/focus/focus_screen.dart';
-import '../../features/habits/habits_screen.dart';
-import '../../features/home/home_screen.dart';
-import '../../features/journal/journal_screen.dart';
 import '../../features/onboarding/onboarding_screen.dart';
+import '../../features/plan/plan_screen.dart';
+import '../../features/privacy/privacy_policy_screen.dart';
 import '../../features/profile/profile_screen.dart';
-import '../../features/roadmap/roadmap_screen.dart';
-import '../../features/screen_time/screen_time_screen.dart';
+import '../../features/session/session_screen.dart';
 import '../../features/settings/settings_screen.dart';
 import '../../features/splash/splash_screen.dart';
-import '../../features/timetable/task_verify_screen.dart';
-import '../../features/timetable/timetable_screen.dart';
-import '../../features/vision_board/vision_board_screen.dart';
-import '../../features/privacy/privacy_policy_screen.dart';
+import '../../features/today/today_screen.dart';
+import '../../features/trends/trends_screen.dart';
 import '../../providers/app_providers.dart';
 import '../../providers/auth_providers.dart';
 import '../../services/firebase/firebase_service.dart';
+import '../constants/route_paths.dart';
 
 class GoRouterRefreshNotifier extends ChangeNotifier {
   GoRouterRefreshNotifier(Ref ref, List<ProviderListenable<dynamic>> providers) {
@@ -87,7 +79,7 @@ final routerProvider = Provider<GoRouter>((ref) {
       }
 
       if (onboardingComplete && isOnboarding) {
-        return RoutePaths.home;
+        return RoutePaths.today;
       }
 
       return null;
@@ -117,72 +109,34 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state, child) => MainShell(child: child),
         routes: [
           GoRoute(
-            path: RoutePaths.home,
-            pageBuilder: (context, state) => const NoTransitionPage(
-              child: HomeScreen(),
-            ),
+            path: RoutePaths.today,
+            pageBuilder: (context, state) =>
+                const NoTransitionPage(child: TodayScreen()),
           ),
           GoRoute(
-            path: RoutePaths.coach,
-            pageBuilder: (context, state) => const NoTransitionPage(
-              child: CoachScreen(),
-            ),
+            path: RoutePaths.trends,
+            pageBuilder: (context, state) =>
+                const NoTransitionPage(child: TrendsScreen()),
           ),
           GoRoute(
-            path: RoutePaths.analytics,
-            pageBuilder: (context, state) => const NoTransitionPage(
-              child: AnalyticsScreen(),
-            ),
+            path: RoutePaths.plan,
+            pageBuilder: (context, state) =>
+                const NoTransitionPage(child: PlanScreen()),
           ),
           GoRoute(
             path: RoutePaths.profile,
-            pageBuilder: (context, state) => const NoTransitionPage(
-              child: ProfileScreen(),
-            ),
+            pageBuilder: (context, state) =>
+                const NoTransitionPage(child: ProfileScreen()),
           ),
         ],
       ),
       GoRoute(
-        path: RoutePaths.chat,
-        builder: (context, state) => const ChatScreen(),
+        path: RoutePaths.apps,
+        builder: (context, state) => const AppsScreen(),
       ),
       GoRoute(
-        path: RoutePaths.accountability,
-        builder: (context, state) => const AccountabilityScreen(),
-      ),
-      GoRoute(
-        path: RoutePaths.focus,
-        builder: (context, state) => const FocusScreen(),
-      ),
-      GoRoute(
-        path: RoutePaths.habits,
-        builder: (context, state) => const HabitsScreen(),
-      ),
-      GoRoute(
-        path: RoutePaths.journal,
-        builder: (context, state) => const JournalScreen(),
-      ),
-      GoRoute(
-        path: RoutePaths.visionBoard,
-        builder: (context, state) => const VisionBoardScreen(),
-      ),
-      GoRoute(
-        path: RoutePaths.roadmap,
-        builder: (context, state) => const RoadmapScreen(),
-      ),
-      GoRoute(
-        path: RoutePaths.timetable,
-        builder: (context, state) => const TimetableScreen(),
-      ),
-      GoRoute(
-        path: '${RoutePaths.taskVerify}/:taskId',
-        builder: (context, state) => TaskVerifyScreen(
-          taskId: state.pathParameters['taskId']!,
-        ),
-      ),
-      GoRoute(
-        path: RoutePaths.screenTime,
-        builder: (context, state) => const ScreenTimeScreen(),
+        path: RoutePaths.session,
+        builder: (context, state) => const SessionScreen(),
       ),
       GoRoute(
         path: RoutePaths.settings,
@@ -200,60 +154,55 @@ final routerProvider = Provider<GoRouter>((ref) {
   );
 });
 
-/// Bottom navigation shell for main tabs.
+/// Bottom navigation shell.
+///
+/// Four tabs, in the order you'd use them: what happened today, whether it's
+/// trending anywhere, what the plan says, and how you're doing overall.
 class MainShell extends StatelessWidget {
   const MainShell({super.key, required this.child});
 
   final Widget child;
 
+  static const _tabs = [
+    RoutePaths.today,
+    RoutePaths.trends,
+    RoutePaths.plan,
+    RoutePaths.profile,
+  ];
+
   int _currentIndex(BuildContext context) {
     final location = GoRouterState.of(context).matchedLocation;
-    if (location.startsWith(RoutePaths.coach)) return 1;
-    if (location.startsWith(RoutePaths.analytics)) return 2;
-    if (location.startsWith(RoutePaths.profile)) return 3;
-    return 0;
+    final index = _tabs.indexWhere(location.startsWith);
+    return index < 0 ? 0 : index;
   }
 
   @override
   Widget build(BuildContext context) {
-    final index = _currentIndex(context);
-
     return Scaffold(
       body: child,
       bottomNavigationBar: NavigationBar(
-        selectedIndex: index,
-        onDestinationSelected: (i) {
-          switch (i) {
-            case 0:
-              context.go(RoutePaths.home);
-            case 1:
-              context.go(RoutePaths.coach);
-            case 2:
-              context.go(RoutePaths.analytics);
-            case 3:
-              context.go(RoutePaths.profile);
-          }
-        },
+        selectedIndex: _currentIndex(context),
+        onDestinationSelected: (i) => context.go(_tabs[i]),
         destinations: const [
           NavigationDestination(
-            icon: Icon(Icons.home_outlined),
-            selectedIcon: Icon(Icons.home),
-            label: 'Home',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.psychology_outlined),
-            selectedIcon: Icon(Icons.psychology),
-            label: 'Coach',
+            icon: Icon(Icons.today_outlined),
+            selectedIcon: Icon(Icons.today),
+            label: 'Today',
           ),
           NavigationDestination(
             icon: Icon(Icons.insights_outlined),
             selectedIcon: Icon(Icons.insights),
-            label: 'Analytics',
+            label: 'Trends',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.trending_down_outlined),
+            selectedIcon: Icon(Icons.trending_down),
+            label: 'Plan',
           ),
           NavigationDestination(
             icon: Icon(Icons.person_outline),
             selectedIcon: Icon(Icons.person),
-            label: 'Profile',
+            label: 'You',
           ),
         ],
       ),

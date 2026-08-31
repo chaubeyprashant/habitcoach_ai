@@ -5,14 +5,14 @@ import 'package:hive_flutter/hive_flutter.dart';
 
 import '../../core/constants/app_constants.dart';
 import '../../models/gamification.dart';
-import '../../models/accountability.dart';
-import '../../models/goal.dart';
-import '../../models/habit.dart';
-import '../../models/scheduled_task.dart';
 import '../../models/screen_time.dart';
+import '../../models/session.dart';
 import '../../models/user_profile.dart';
 
-/// Hive-backed local storage service.
+/// Hive-backed local storage.
+///
+/// Local is the source of truth: the app must work fully offline and only
+/// syncs to Firestore opportunistically.
 class HiveService {
   HiveService._();
   static final HiveService instance = HiveService._();
@@ -24,32 +24,25 @@ class HiveService {
       return;
     }
     await Hive.initFlutter();
-    
+
     try {
       await Future.wait([
         Hive.openBox(AppConstants.userBox),
-        Hive.openBox(AppConstants.goalsBox),
-        Hive.openBox(AppConstants.habitsBox),
-        Hive.openBox(AppConstants.journalBox),
         Hive.openBox(AppConstants.settingsBox),
-        Hive.openBox(AppConstants.tasksBox),
+        Hive.openBox(AppConstants.usageBox),
       ]);
     } catch (e, stack) {
-      // Keep error logging for robustness
-      debugPrint("Error opening Hive boxes: $e");
+      debugPrint('Error opening Hive boxes: $e');
       debugPrint(stack.toString());
     }
     _initialized = true;
   }
 
   Box get _userBox => Hive.box(AppConstants.userBox);
-  Box get _goalsBox => Hive.box(AppConstants.goalsBox);
-  Box get _habitsBox => Hive.box(AppConstants.habitsBox);
-  Box get _journalBox => Hive.box(AppConstants.journalBox);
   Box get _settingsBox => Hive.box(AppConstants.settingsBox);
-  Box get _tasksBox => Hive.box(AppConstants.tasksBox);
+  Box get _usageBox => Hive.box(AppConstants.usageBox);
 
-  // User Profile
+  // User profile
   Future<void> saveUserProfile(UserProfile profile) async {
     await _userBox.put('profile', jsonEncode(profile.toJson()));
   }
@@ -57,168 +50,176 @@ class HiveService {
   UserProfile? getUserProfile() {
     final data = _userBox.get('profile') as String?;
     if (data == null) return null;
-    return UserProfile.fromJson(jsonDecode(data) as Map<String, dynamic>);
+    try {
+      return UserProfile.fromJson(jsonDecode(data) as Map<String, dynamic>);
+    } catch (e) {
+      // A v1 profile that can't be parsed shouldn't wedge the app on launch.
+      debugPrint('Discarding unreadable profile: $e');
+      return null;
+    }
   }
 
-  // Roadmap
-  Future<void> saveRoadmap(Roadmap roadmap) async {
-    await _goalsBox.put('roadmap', jsonEncode(roadmap.toJson()));
+  // Taper plan
+  Future<void> saveTaperPlan(TaperPlan plan) async {
+    await _usageBox.put('taper_plan', jsonEncode(plan.toJson()));
   }
 
-  Roadmap? getRoadmap() {
-    final data = _goalsBox.get('roadmap') as String?;
+  TaperPlan getTaperPlan() {
+    final data = _usageBox.get('taper_plan') as String?;
+    if (data == null) return const TaperPlan();
+    try {
+      return TaperPlan.fromJson(jsonDecode(data) as Map<String, dynamic>);
+    } catch (e) {
+      debugPrint('Discarding unreadable taper plan: $e');
+      return const TaperPlan();
+    }
+  }
+
+  // Daily usage history, keyed by yyyy-MM-dd so writes are idempotent.
+  Future<void> saveDayUsage(DayUsage day) async {
+    await _usageBox.put(_dayKey(day.date), jsonEncode(day.toJson()));
+  }
+
+  Future<void> saveUsageHistory(List<DayUsage> days) async {
+    await _usageBox.putAll({
+      for (final day in days) _dayKey(day.date): jsonEncode(day.toJson()),
+    });
+  }
+
+  DayUsage? getDayUsage(DateTime date) {
+    final data = _usageBox.get(_dayKey(date)) as String?;
     if (data == null) return null;
-    return Roadmap.fromJson(jsonDecode(data) as Map<String, dynamic>);
+    try {
+      return DayUsage.fromJson(jsonDecode(data) as Map<String, dynamic>);
+    } catch (e) {
+      return null;
+    }
   }
 
-  // Accountability
-  Future<void> saveAccountabilityRecords(
-    List<AccountabilityRecord> records,
-  ) async {
+  List<DayUsage> getUsageHistory() {
+    final days = <DayUsage>[];
+    for (final key in _usageBox.keys) {
+      if (key is! String || !key.startsWith('day_')) continue;
+      final data = _usageBox.get(key) as String?;
+      if (data == null) continue;
+      try {
+        days.add(DayUsage.fromJson(jsonDecode(data) as Map<String, dynamic>));
+      } catch (e) {
+        continue;
+      }
+    }
+    days.sort((a, b) => a.date.compareTo(b.date));
+    return days;
+  }
+
+  /// Drops days older than [AppConstants.maxHistoryDays] so the box doesn't
+  /// grow without bound on a phone the user keeps for years.
+  Future<void> pruneHistory() async {
+    final cutoff = DateTime.now().subtract(
+      const Duration(days: AppConstants.maxHistoryDays),
+    );
+    final stale = <String>[];
+    for (final key in _usageBox.keys) {
+      if (key is! String || !key.startsWith('day_')) continue;
+      final data = _usageBox.get(key) as String?;
+      if (data == null) continue;
+      try {
+        final day = DayUsage.fromJson(jsonDecode(data) as Map<String, dynamic>);
+        if (day.date.isBefore(cutoff)) stale.add(key);
+      } catch (e) {
+        stale.add(key);
+      }
+    }
+    if (stale.isNotEmpty) await _usageBox.deleteAll(stale);
+  }
+
+  String _dayKey(DateTime date) =>
+      'day_${date.year.toString().padLeft(4, '0')}-'
+      '${date.month.toString().padLeft(2, '0')}-'
+      '${date.day.toString().padLeft(2, '0')}';
+
+  // Nudge settings
+  Future<void> saveNudgeSettings(NudgeSettings settings) async {
+    await _settingsBox.put('nudge_settings', jsonEncode(settings.toJson()));
+  }
+
+  NudgeSettings getNudgeSettings() {
+    final data = _settingsBox.get('nudge_settings') as String?;
+    if (data == null) return const NudgeSettings();
+    try {
+      return NudgeSettings.fromJson(jsonDecode(data) as Map<String, dynamic>);
+    } catch (e) {
+      return const NudgeSettings();
+    }
+  }
+
+  // Phone-free sessions
+  Future<void> savePhoneFreeSessions(List<PhoneFreeSession> sessions) async {
     await _settingsBox.put(
-      'accountability',
-      records.map((r) => r.toJson()).toList(),
+      'phone_free_sessions',
+      jsonEncode(sessions.map((s) => s.toJson()).toList()),
     );
   }
 
-  List<AccountabilityRecord> getAccountabilityRecords() {
-    final data = _settingsBox.get('accountability') as List<dynamic>?;
+  List<PhoneFreeSession> getPhoneFreeSessions() {
+    final data = _settingsBox.get('phone_free_sessions') as String?;
     if (data == null) return [];
-    return data
-        .map((r) => AccountabilityRecord.fromJson(r as Map<String, dynamic>))
-        .toList();
-  }
-
-  // Habits
-  Future<void> saveHabits(List<Habit> habits) async {
-    await _habitsBox.put(
-      'habits',
-      habits.map((h) => h.toJson()).toList(),
-    );
-  }
-
-  List<Habit> getHabits() {
-    final data = _habitsBox.get('habits') as List<dynamic>?;
-    if (data == null) return _defaultHabits();
-    return data.map((h) => Habit.fromJson(h as Map<String, dynamic>)).toList();
-  }
-
-  // Journal
-  Future<void> saveJournalEntries(List<JournalEntry> entries) async {
-    await _journalBox.put(
-      'entries',
-      entries.map((e) => e.toJson()).toList(),
-    );
-  }
-
-  List<JournalEntry> getJournalEntries() {
-    final data = _journalBox.get('entries') as List<dynamic>?;
-    if (data == null) return [];
-    return data
-        .map((e) => JournalEntry.fromJson(e as Map<String, dynamic>))
-        .toList();
-  }
-
-  // Focus sessions
-  Future<void> saveFocusSessions(List<FocusSession> sessions) async {
-    await _settingsBox.put(
-      'focus_sessions',
-      sessions.map((s) => s.toJson()).toList(),
-    );
-  }
-
-  List<FocusSession> getFocusSessions() {
-    final data = _settingsBox.get('focus_sessions') as List<dynamic>?;
-    if (data == null) return [];
-    return data
-        .map((s) => FocusSession.fromJson(s as Map<String, dynamic>))
-        .toList();
-  }
-
-  // Coach messages
-  Future<void> saveCoachMessage(String message) async {
-    await _settingsBox.put('last_coach_message', message);
-  }
-
-  String? getLastCoachMessage() =>
-      _settingsBox.get('last_coach_message') as String?;
-
-  // Scheduled tasks
-  Future<void> saveScheduledTasks(List<ScheduledTask> tasks) async {
-    await _tasksBox.put(
-      'tasks',
-      tasks.map((t) => t.toJson()).toList(),
-    );
-  }
-
-  List<ScheduledTask> getScheduledTasks() {
-    final data = _tasksBox.get('tasks') as List<dynamic>?;
-    if (data == null) return [];
-    return data
-        .map((t) => ScheduledTask.fromJson(t as Map<String, dynamic>))
-        .toList();
-  }
-
-  // Screen time
-  Future<void> saveScreenTimeGoal(ScreenTimeGoal goal) async {
-    await _settingsBox.put('screen_time_goal', goal.toJson());
-  }
-
-  ScreenTimeGoal getScreenTimeGoal() {
-    final data = _settingsBox.get('screen_time_goal') as Map<dynamic, dynamic>?;
-    if (data == null) return const ScreenTimeGoal();
-    return ScreenTimeGoal.fromJson(Map<String, dynamic>.from(data));
-  }
-
-  Future<void> saveScreenTimeLogs(List<ScreenTimeLog> logs) async {
-    await _settingsBox.put(
-      'screen_time_logs',
-      logs.map((l) => l.toJson()).toList(),
-    );
-  }
-
-  List<ScreenTimeLog> getScreenTimeLogs() {
-    final data = _settingsBox.get('screen_time_logs') as List<dynamic>?;
-    if (data == null) return [];
-    return data
-        .map((l) => ScreenTimeLog.fromJson(l as Map<String, dynamic>))
-        .toList();
+    try {
+      final list = jsonDecode(data) as List<dynamic>;
+      return list
+          .map((s) => PhoneFreeSession.fromJson(Map<String, dynamic>.from(s as Map)))
+          .toList();
+    } catch (e) {
+      return [];
+    }
   }
 
   // Gamification
   Future<void> saveGamificationStats(GamificationStats stats) async {
-    await _settingsBox.put('gamification_stats', stats.toJson());
+    await _settingsBox.put('gamification_stats', jsonEncode(stats.toJson()));
   }
 
   GamificationStats getGamificationStats() {
-    final data = _settingsBox.get('gamification_stats') as Map<dynamic, dynamic>?;
+    final data = _settingsBox.get('gamification_stats') as String?;
     if (data == null) return const GamificationStats();
-    return GamificationStats.fromJson(Map<String, dynamic>.from(data));
+    try {
+      return GamificationStats.fromJson(
+        jsonDecode(data) as Map<String, dynamic>,
+      );
+    } catch (e) {
+      return const GamificationStats();
+    }
   }
 
-  bool getMissedTaskCallsEnabled() =>
-      _settingsBox.get('missed_task_calls_enabled', defaultValue: true) as bool;
+  /// Last weekly review the user was actually shown, so the step-down
+  /// celebration fires once rather than on every app open.
+  DateTime? getLastReviewShownAt() {
+    final data = _settingsBox.get('last_review_shown') as String?;
+    if (data == null) return null;
+    return DateTime.tryParse(data);
+  }
 
-  Future<void> setMissedTaskCallsEnabled(bool enabled) async {
-    await _settingsBox.put('missed_task_calls_enabled', enabled);
+  Future<void> setLastReviewShownAt(DateTime at) async {
+    await _settingsBox.put('last_review_shown', at.toIso8601String());
+  }
+
+  /// Last time a given nudge fired, so a warning at 80% doesn't re-fire on
+  /// every refresh for the rest of the day.
+  DateTime? getLastNudgeAt(String kind) {
+    final data = _settingsBox.get('nudge_at_$kind') as String?;
+    if (data == null) return null;
+    return DateTime.tryParse(data);
+  }
+
+  Future<void> setLastNudgeAt(String kind, DateTime at) async {
+    await _settingsBox.put('nudge_at_$kind', at.toIso8601String());
   }
 
   Future<void> clearAll() async {
     await Future.wait([
       _userBox.clear(),
-      _goalsBox.clear(),
-      _habitsBox.clear(),
-      _journalBox.clear(),
       _settingsBox.clear(),
-      _tasksBox.clear(),
+      _usageBox.clear(),
     ]);
   }
-
-  List<Habit> _defaultHabits() => [
-        const Habit(id: '1', name: 'Morning Routine', icon: '🌅'),
-        const Habit(id: '2', name: 'Workout', icon: '💪'),
-        const Habit(id: '3', name: 'Meditation', icon: '🧘'),
-        const Habit(id: '4', name: 'Reading', icon: '📚'),
-        const Habit(id: '5', name: 'Water Intake', icon: '💧'),
-      ];
 }

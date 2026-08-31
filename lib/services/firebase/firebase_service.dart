@@ -2,7 +2,6 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:flutter/foundation.dart';
 
-import '../../core/errors/app_exception.dart';
 import '../../firebase_options.dart';
 
 /// Firebase initialization wrapper.
@@ -29,13 +28,20 @@ class FirebaseService {
       );
 
       if (!kDebugMode) {
-        FlutterError.onError =
-            FirebaseCrashlytics.instance.recordFlutterFatalError;
+        // Chain with the existing handler instead of overwriting it
+        // so both AppLogger and Crashlytics receive errors.
+        final existingHandler = FlutterError.onError;
+        FlutterError.onError = (details) {
+          existingHandler?.call(details);
+          FirebaseCrashlytics.instance.recordFlutterFatalError(details);
+        };
       }
 
       _initialized = true;
-    } catch (e) {
-      throw StorageException('Firebase init failed: $e');
+    } catch (e, stack) {
+      // Log but do NOT throw — the app must start even if Firebase is
+      // unavailable (e.g., Google Play automated testing, no network).
+      debugPrint('Firebase init failed: $e\n$stack');
     }
   }
 }

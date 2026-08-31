@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_spacing.dart';
 import '../../core/utils/app_utils.dart';
-import '../../models/habit.dart';
+import '../../models/gamification.dart';
 
 class AchievementsGrid extends StatelessWidget {
   const AchievementsGrid({
@@ -104,7 +104,7 @@ void showGamificationReward(
           const SizedBox(width: AppSpacing.sm),
           Expanded(
             child: Text(
-              leveledUp ? 'Level Up!' : 'Quest Complete!',
+              leveledUp ? 'Level up' : 'Nice work',
               style: const TextStyle(fontWeight: FontWeight.bold),
             ),
           ),

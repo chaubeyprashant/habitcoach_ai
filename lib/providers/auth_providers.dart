@@ -111,10 +111,9 @@ final cloudSyncProvider = Provider<void>((ref) {
       if (!ref.exists(userProfileProvider)) return;
 
       ref.invalidate(userProfileProvider);
-      ref.invalidate(roadmapProvider);
-      ref.invalidate(timetableProvider);
       ref.invalidate(screenTimeProvider);
-      ref.invalidate(habitsProvider);
+      ref.invalidate(sessionsProvider);
+      ref.invalidate(nudgeSettingsProvider);
     }
   });
 });

@@ -25,43 +25,52 @@ class _SplashScreenState extends ConsumerState<SplashScreen> {
   }
 
   Future<void> _navigate() async {
-    await Future<void>.delayed(const Duration(seconds: 2));
+    // Long enough to read the tagline, short enough not to be a toll booth.
+    await Future<void>.delayed(const Duration(milliseconds: 1400));
     if (!mounted) return;
 
-    await ref.read(userProfileProvider.notifier).load();
-    if (!mounted) return;
-
-    final firebaseReady = FirebaseService.instance.isInitialized;
-    if (firebaseReady) {
-      final authState = ref.read(authStateProvider);
-      await authState.when(
-        data: (_) async {},
-        loading: () async {
-          await ref.read(authStateProvider.future);
-        },
-        error: (_, __) async {},
-      );
-      if (!mounted) return;
-
-      final user = ref.read(authStateProvider).valueOrNull;
-      if (user == null) {
-        context.go(RoutePaths.login);
-        return;
-      }
-
-      // Pull user data from Firestore on app start
-      await ref.read(userSyncServiceProvider).pullFromCloud();
+    try {
       await ref.read(userProfileProvider.notifier).load();
       if (!mounted) return;
-    }
 
-    final profile = ref.read(userProfileProvider).valueOrNull;
-    if (!mounted) return;
+      final firebaseReady = FirebaseService.instance.isInitialized;
+      if (firebaseReady) {
+        final authState = ref.read(authStateProvider);
+        await authState.when(
+          data: (_) async {},
+          loading: () async {
+            await ref.read(authStateProvider.future);
+          },
+          error: (_, __) async {},
+        );
+        if (!mounted) return;
 
-    if (profile?.onboardingComplete ?? false) {
-      context.go(RoutePaths.home);
-    } else {
-      context.go(RoutePaths.onboarding);
+        final user = ref.read(authStateProvider).valueOrNull;
+        if (user == null) {
+          context.go(RoutePaths.login);
+          return;
+        }
+
+        // Pull user data from Firestore on app start
+        await ref.read(userSyncServiceProvider).pullFromCloud();
+        await ref.read(userProfileProvider.notifier).load();
+        if (!mounted) return;
+      }
+
+      final profile = ref.read(userProfileProvider).valueOrNull;
+      if (!mounted) return;
+
+      if (profile?.onboardingComplete ?? false) {
+        context.go(RoutePaths.today);
+      } else {
+        context.go(RoutePaths.onboarding);
+      }
+    } catch (e) {
+      // If anything fails during navigation (network error, parse error,
+      // etc.), send the user to login instead of freezing on splash.
+      if (mounted) {
+        context.go(RoutePaths.login);
+      }
     }
   }
 
@@ -101,7 +110,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen> {
                   ],
                 ),
                 child: const Icon(
-                  Icons.rocket_launch,
+                  Icons.trending_down,
                   size: 48,
                   color: Colors.white,
                 ),

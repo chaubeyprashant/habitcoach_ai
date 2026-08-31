@@ -1,7 +1,5 @@
 import 'package:equatable/equatable.dart';
 
-import 'habit.dart';
-
 /// Local gamification progress beyond profile XP fields.
 class GamificationStats extends Equatable {
   const GamificationStats({
@@ -124,4 +122,28 @@ class AchievementDefinition extends Equatable {
 
   @override
   List<Object?> get props => [id];
+}
+
+/// An unlocked (or still-locked) achievement shown in the profile grid.
+class Achievement extends Equatable {
+  const Achievement({
+    required this.id,
+    required this.title,
+    required this.description,
+    required this.icon,
+    this.unlockedAt,
+    this.xpReward = 100,
+  });
+
+  final String id;
+  final String title;
+  final String description;
+  final String icon;
+  final DateTime? unlockedAt;
+  final int xpReward;
+
+  bool get isUnlocked => unlockedAt != null;
+
+  @override
+  List<Object?> get props => [id, unlockedAt];
 }

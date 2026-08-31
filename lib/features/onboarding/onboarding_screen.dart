@@ -1,238 +1,204 @@
-import 'package:flutter/material.dart';
-import 'package:flutter_hooks/flutter_hooks.dart';
-import 'package:hooks_riverpod/hooks_riverpod.dart';
-import 'package:go_router/go_router.dart';
+import 'dart:math' as math;
 
+import 'package:flutter/material.dart';
+import 'package:flutter_animate/flutter_animate.dart';
+import 'package:go_router/go_router.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../core/constants/app_constants.dart';
 import '../../core/constants/route_paths.dart';
 import '../../core/extensions/context_extensions.dart';
+import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_spacing.dart';
-import '../../core/utils/app_logger.dart';
+import '../../core/utils/app_utils.dart';
+import '../../models/screen_time.dart';
 import '../../models/user_profile.dart';
 import '../../providers/app_providers.dart';
-import '../../providers/auth_providers.dart';
-import '../../shared/widgets/coach_message_card.dart';
 
-class OnboardingScreen extends HookConsumerWidget {
+/// Setup, in the order that earns trust.
+///
+/// The pitch comes first, then we ask for tracking, then — critically — we
+/// show the user their own real number before asking them to commit to
+/// anything. Someone who has just seen "you averaged 6h 12m" is a different
+/// person from someone who hasn't.
+class OnboardingScreen extends ConsumerStatefulWidget {
   const OnboardingScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final pageController = usePageController();
-    final currentPage = useState(0);
-    final isLoading = useState(false);
+  ConsumerState<OnboardingScreen> createState() => _OnboardingScreenState();
+}
 
-    final goalCategory = useState<GoalCategory?>(null);
-    final identityGoal = useState('');
-    final deadline = useState<GoalDeadline?>(null);
-    final customDeadlineDays = useState<int?>(null);
-    final skillLevel = useState<SkillLevel?>(null);
-    final dailyHours = useState<DailyHours?>(null);
-    final customDailyHours = useState<double?>(null);
-    final motivation = useState('');
+class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
+    with WidgetsBindingObserver {
+  final _controller = PageController();
+  final _detailController = TextEditingController();
 
-    final steps = [
-      _StepData(
-        title: 'What are you working on?',
-        subtitle: 'Students, parents, professionals — everyone\'s welcome',
-        child: _GoalStep(
-          category: goalCategory.value,
-          value: identityGoal.value,
-          onCategory: (c) => goalCategory.value = c,
-          onChanged: (v) => identityGoal.value = v,
-        ),
-      ),
-      _StepData(
-        title: 'When is your deadline?',
-        subtitle: 'Set a realistic timeline',
-        child: _DeadlineStep(
-          selected: deadline.value,
-          customDays: customDeadlineDays.value,
-          onSelected: (d) => deadline.value = d,
-          onCustomDays: (d) => customDeadlineDays.value = d,
-        ),
-      ),
-      _StepData(
-        title: 'How familiar are you?',
-        subtitle: 'We\'ll match the pace to you',
-        child: _SkillLevelStep(
-          selected: skillLevel.value,
-          onSelected: (s) => skillLevel.value = s,
-        ),
-      ),
-      _StepData(
-        title: 'Hours available daily?',
-        subtitle: 'Consistency beats intensity',
-        child: _DailyHoursStep(
-          selected: dailyHours.value,
-          customHours: customDailyHours.value,
-          onSelected: (h) => dailyHours.value = h,
-          onCustomHours: (h) => customDailyHours.value = h,
-        ),
-      ),
-      _StepData(
-        title: 'Why is this important?',
-        subtitle: 'Your AI coach will remind you on hard days',
-        child: _MotivationStep(
-          value: motivation.value,
-          onChanged: (v) => motivation.value = v,
-        ),
-      ),
-    ];
+  int _page = 0;
+  bool _checkingPermission = false;
 
-    bool canProceed() {
-      switch (currentPage.value) {
-        case 0:
-          return goalCategory.value != null &&
-              identityGoal.value.trim().length >= 3;
-        case 1:
-          if (deadline.value == null) return false;
-          if (deadline.value == GoalDeadline.custom) {
-            return (customDeadlineDays.value ?? 0) > 0;
-          }
-          return true;
-        case 2:
-          return skillLevel.value != null;
-        case 3:
-          if (dailyHours.value == null) return false;
-          if (dailyHours.value == DailyHours.custom) {
-            return (customDailyHours.value ?? 0) > 0;
-          }
-          return true;
-        case 4:
-          return motivation.value.trim().length >= 10;
-        default:
-          return false;
+  /// Real measured average once backfill lands, otherwise null.
+  int? _measuredBaseline;
+
+  /// What the user says they do, used only when we cannot measure.
+  int _estimatedBaseline = 300;
+
+  int _goalMinutes = AppConstants.defaultGoalMinutes;
+  TaperPace _pace = TaperPace.steady;
+  ReductionReason _reason = ReductionReason.time;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _controller.dispose();
+    _detailController.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // The permission is granted in Settings, not in a dialog, so returning
+    // to the app is the only signal we get.
+    if (state == AppLifecycleState.resumed && _page == 1) {
+      _checkPermissionAndBackfill();
+    }
+  }
+
+  int get _baseline => _measuredBaseline ?? _estimatedBaseline;
+
+  Future<void> _checkPermissionAndBackfill() async {
+    if (_checkingPermission) return;
+    setState(() => _checkingPermission = true);
+
+    final repo = ref.read(screenTimeRepositoryProvider);
+    final granted = await repo.hasTrackingPermission();
+
+    if (granted) {
+      await repo.backfillHistory();
+      final measured = repo.backfilledBaseline();
+      if (mounted && measured != null) {
+        setState(() {
+          _measuredBaseline = measured;
+          // Default the goal to something that is actually a reduction for
+          // this person, not a generic two hours.
+          _goalMinutes = math.max(45, (measured * 0.45).round());
+        });
       }
     }
 
-    Future<void> completeOnboarding() async {
-      isLoading.value = true;
-      try {
-        final userId = ref.read(authServiceProvider).currentUser?.uid;
-        final profile = UserProfile(
-          id: userId ?? DateTime.now().millisecondsSinceEpoch.toString(),
-          identityGoal: identityGoal.value.trim(),
-          goalCategory: goalCategory.value ?? GoalCategory.habits,
-          deadline: deadline.value!,
-          skillLevel: skillLevel.value!,
-          dailyHours: dailyHours.value!,
-          motivation: motivation.value.trim(),
-          customDeadlineDays: customDeadlineDays.value,
-          customDailyHours: customDailyHours.value,
-          displayName: ref.read(authServiceProvider).currentUser?.displayName,
+    if (!mounted) return;
+    setState(() => _checkingPermission = false);
+    ref.invalidate(trackingPermissionProvider);
+
+    if (granted) _next();
+  }
+
+  void _next() {
+    if (_page >= 4) return;
+    _controller.nextPage(
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOut,
+    );
+  }
+
+  Future<void> _finish() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+
+    final profile = UserProfile(
+      id: const Uuid().v4(),
+      reason: _reason,
+      reasonDetail: _detailController.text.trim().isEmpty
+          ? null
+          : _detailController.text.trim(),
+      createdAt: DateTime.now(),
+    );
+
+    await ref.read(userProfileProvider.notifier).completeOnboarding(profile);
+
+    await ref.read(screenTimeProvider.notifier).startPlan(
+          estimatedBaselineMinutes: _baseline,
+          goalMinutes: _goalMinutes,
+          pace: _pace,
         );
 
-        await ref.read(userProfileProvider.notifier).completeOnboarding(profile);
-        await ref.read(roadmapProvider.notifier).generate(profile);
-        try {
-          await ref.read(timetableProvider.notifier).generateFromProfile(profile);
-          AppLogger.info('Onboarding', 'Timetable generated during onboarding');
-        } catch (e, stack) {
-          AppLogger.warning(
-            'Onboarding',
-            'Timetable generation skipped/failed — user can add Gemini key in Settings',
-            e,
-            stack,
-          );
-        }
+    if (!mounted) return;
+    context.go(RoutePaths.today);
+  }
 
-        if (context.mounted) {
-          context.go(RoutePaths.home);
-        }
-      } catch (e) {
-        if (context.mounted) {
-          context.showSnackBar('Something went wrong. Please try again.', isError: true);
-        }
-      } finally {
-        if (context.mounted) {
-          isLoading.value = false;
-        }
-      }
-    }
-
+  @override
+  Widget build(BuildContext context) {
     return Scaffold(
       body: SafeArea(
         child: Column(
           children: [
             Padding(
-              padding: AppSpacing.pagePadding,
+              padding: const EdgeInsets.all(AppSpacing.md),
               child: Row(
                 children: [
-                  if (currentPage.value > 0)
-                    IconButton(
-                      onPressed: () {
-                        pageController.previousPage(
-                          duration: const Duration(milliseconds: 300),
-                          curve: Curves.easeInOut,
-                        );
-                      },
-                      icon: const Icon(Icons.arrow_back),
+                  for (var i = 0; i < 5; i++)
+                    Expanded(
+                      child: Container(
+                        height: 3,
+                        margin: const EdgeInsets.symmetric(horizontal: 3),
+                        decoration: BoxDecoration(
+                          color: i <= _page
+                              ? AppColors.primary
+                              : context.colorScheme.onSurface
+                                  .withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
                     ),
-                  Expanded(
-                    child: LinearProgressIndicator(
-                      value: (currentPage.value + 1) / steps.length,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                  ),
-                  const SizedBox(width: 48),
                 ],
               ),
             ),
             Expanded(
-              child: PageView.builder(
-                controller: pageController,
+              child: PageView(
+                controller: _controller,
                 physics: const NeverScrollableScrollPhysics(),
-                onPageChanged: (i) => currentPage.value = i,
-                itemCount: steps.length,
-                itemBuilder: (context, index) {
-                  final step = steps[index];
-                  return Padding(
-                    padding: AppSpacing.pagePadding,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          step.title,
-                          style: context.textTheme.headlineMedium?.copyWith(
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        const SizedBox(height: AppSpacing.sm),
-                        Text(
-                          step.subtitle,
-                          style: context.textTheme.bodyLarge?.copyWith(
-                            color: context.colorScheme.onSurface.withValues(
-                              alpha: 0.6,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: AppSpacing.xl),
-                        Expanded(child: step.child),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ),
-            Padding(
-              padding: AppSpacing.pagePadding,
-              child: PrimaryButton(
-                label: currentPage.value == steps.length - 1
-                    ? 'Generate My Roadmap'
-                    : 'Continue',
-                isLoading: isLoading.value,
-                onPressed: canProceed()
-                    ? () {
-                        if (currentPage.value == steps.length - 1) {
-                          completeOnboarding();
-                        } else {
-                          pageController.nextPage(
-                            duration: const Duration(milliseconds: 300),
-                            curve: Curves.easeInOut,
-                          );
-                        }
-                      }
-                    : null,
+                onPageChanged: (i) => setState(() => _page = i),
+                children: [
+                  _PitchPage(onNext: _next),
+                  _PermissionPage(
+                    checking: _checkingPermission,
+                    onGrant: () async {
+                      await ref
+                          .read(screenTimeRepositoryProvider)
+                          .openTrackingSettings();
+                    },
+                    onSkip: _next,
+                  ),
+                  _BaselinePage(
+                    measured: _measuredBaseline,
+                    estimated: _estimatedBaseline,
+                    onEstimateChanged: (v) =>
+                        setState(() => _estimatedBaseline = v),
+                    onNext: _next,
+                  ),
+                  _ReasonPage(
+                    selected: _reason,
+                    detailController: _detailController,
+                    onSelected: (r) => setState(() => _reason = r),
+                    onNext: _next,
+                  ),
+                  _PlanPage(
+                    baseline: _baseline,
+                    goalMinutes: _goalMinutes,
+                    pace: _pace,
+                    saving: _saving,
+                    onGoalChanged: (v) => setState(() => _goalMinutes = v),
+                    onPaceChanged: (p) => setState(() => _pace = p),
+                    onFinish: _finish,
+                  ),
+                ],
               ),
             ),
           ],
@@ -242,235 +208,574 @@ class OnboardingScreen extends HookConsumerWidget {
   }
 }
 
-class _StepData {
-  const _StepData({
-    required this.title,
-    required this.subtitle,
-    required this.child,
-  });
+class _Page extends StatelessWidget {
+  const _Page({required this.children});
 
-  final String title;
-  final String subtitle;
-  final Widget child;
-}
-
-class _GoalStep extends StatelessWidget {
-  const _GoalStep({
-    required this.category,
-    required this.value,
-    required this.onCategory,
-    required this.onChanged,
-  });
-
-  final GoalCategory? category;
-  final String value;
-  final ValueChanged<GoalCategory> onCategory;
-  final ValueChanged<String> onChanged;
-
-  static const _suggestions = {
-    GoalCategory.health: ['Exercise daily', 'Eat healthier', 'Sleep better', 'Drink more water'],
-    GoalCategory.habits: ['Wake up early', 'Read daily', 'Meditate', 'Journal'],
-    GoalCategory.learning: ['Learn a language', 'Study for exams', 'Learn coding', 'Read books'],
-    GoalCategory.productivity: ['Stay organized', 'Finish projects', 'Plan my day'],
-    GoalCategory.creativity: ['Draw daily', 'Write a book', 'Learn music', 'Photography'],
-    GoalCategory.relationships: ['Family time', 'Call parents', 'Be more present'],
-    GoalCategory.screenTime: ['Less phone use', 'No social media mornings', 'Digital detox'],
-    GoalCategory.career: ['Get a new job', 'Build skills', 'Start a business'],
-    GoalCategory.other: ['Build confidence', 'Be more consistent', 'Improve myself'],
-  };
+  final List<Widget> children;
 
   @override
   Widget build(BuildContext context) {
-    final suggestions = category != null ? _suggestions[category]! : <String>[];
+    return ListView(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+      children: children,
+    );
+  }
+}
 
-    return SingleChildScrollView(
-      child: Column(
+class _Title extends StatelessWidget {
+  const _Title(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      text,
+      style: context.textTheme.headlineSmall?.copyWith(
+        fontWeight: FontWeight.bold,
+        height: 1.2,
+      ),
+    );
+  }
+}
+
+class _Body extends StatelessWidget {
+  const _Body(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      text,
+      style: context.textTheme.bodyMedium?.copyWith(
+        height: 1.5,
+        color: context.colorScheme.onSurface.withValues(alpha: 0.75),
+      ),
+    );
+  }
+}
+
+class _PitchPage extends StatelessWidget {
+  const _PitchPage({required this.onNext});
+
+  final VoidCallback onNext;
+
+  @override
+  Widget build(BuildContext context) {
+    return _Page(
+      children: [
+        const SizedBox(height: AppSpacing.xl),
+        Text(
+          AppConstants.appName,
+          style: context.textTheme.displaySmall?.copyWith(
+            fontWeight: FontWeight.bold,
+            color: AppColors.primary,
+          ),
+        ),
+        const SizedBox(height: AppSpacing.xs),
+        _Title(AppConstants.appTagline),
+        const SizedBox(height: AppSpacing.lg),
+        _Body(AppConstants.appPitch),
+        const SizedBox(height: AppSpacing.xl),
+        const _Bullet(
+          icon: Icons.query_stats,
+          title: 'It measures, you do not',
+          body: 'Real per-app screen time straight from Android. No logging, '
+              'no guessing.',
+        ),
+        const _Bullet(
+          icon: Icons.stairs_outlined,
+          title: 'One small step a week',
+          body: 'Your target drops by a few percent each week from wherever '
+              'you actually are. Not from zero.',
+        ),
+        const _Bullet(
+          icon: Icons.pause_circle_outline,
+          title: 'A bad week just repeats',
+          body: 'Miss your target and nothing gets harder. The plan waits.',
+        ),
+        const SizedBox(height: AppSpacing.xl),
+        FilledButton(
+          onPressed: onNext,
+          style: FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+          ),
+          child: const Text('Get started'),
+        ),
+        const SizedBox(height: AppSpacing.lg),
+      ],
+    ).animate().fadeIn(duration: 400.ms);
+  }
+}
+
+class _Bullet extends StatelessWidget {
+  const _Bullet({
+    required this.icon,
+    required this.title,
+    required this.body,
+  });
+
+  final IconData icon;
+  final String title;
+  final String body;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: AppSpacing.lg),
+      child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('Choose a category', style: Theme.of(context).textTheme.labelLarge),
-          const SizedBox(height: AppSpacing.sm),
-          Wrap(
-            spacing: AppSpacing.sm,
-            runSpacing: AppSpacing.sm,
-            children: GoalCategory.values.map((c) {
-              return FilterChip(
-                label: Text(c.label),
-                selected: category == c,
-                onSelected: (_) => onCategory(c),
-              );
-            }).toList(),
+          Icon(icon, color: AppColors.primary, size: 22),
+          const SizedBox(width: AppSpacing.md),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: context.textTheme.bodyLarge
+                      ?.copyWith(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  body,
+                  style: context.textTheme.bodySmall?.copyWith(
+                    height: 1.4,
+                    color:
+                        context.colorScheme.onSurface.withValues(alpha: 0.7),
+                  ),
+                ),
+              ],
+            ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PermissionPage extends ConsumerWidget {
+  const _PermissionPage({
+    required this.checking,
+    required this.onGrant,
+    required this.onSkip,
+  });
+
+  final bool checking;
+  final Future<void> Function() onGrant;
+  final VoidCallback onSkip;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final supported =
+        ref.watch(screenTimeRepositoryProvider).isAutoTrackingSupported;
+
+    if (!supported) {
+      // iOS has no readable screen-time API for third-party apps, so don't
+      // pretend otherwise — go straight to the manual path.
+      return _Page(
+        children: [
+          const SizedBox(height: AppSpacing.xl),
+          const _Title('We will need your help on this device'),
+          const SizedBox(height: AppSpacing.md),
+          const _Body(
+            'This platform does not let apps read your screen time, so you '
+            'will enter it yourself each day. Everything else works the same.',
+          ),
+          const SizedBox(height: AppSpacing.xl),
+          FilledButton(
+            onPressed: onSkip,
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+            ),
+            child: const Text('Continue'),
+          ),
+        ],
+      );
+    }
+
+    return _Page(
+      children: [
+        const SizedBox(height: AppSpacing.xl),
+        const _Title('Let it see your screen time'),
+        const SizedBox(height: AppSpacing.md),
+        const _Body(
+          'Android keeps a record of how long each app is open. Give '
+          'Taper access to it and your numbers fill in on their own — '
+          'including the last week, so you get a real baseline today rather '
+          'than in seven days.',
+        ),
+        const SizedBox(height: AppSpacing.lg),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(AppSpacing.md),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.lock_outline, size: 18),
+                    const SizedBox(width: AppSpacing.sm),
+                    Text(
+                      'Where this data goes',
+                      style: context.textTheme.bodyMedium
+                          ?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                Text(
+                  'Which apps you use, and for how long, stays on this phone. '
+                  'If you sign in, only your daily totals sync — never the '
+                  'per-app breakdown.',
+                  style: context.textTheme.bodySmall?.copyWith(height: 1.4),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: AppSpacing.lg),
+        Text(
+          "You'll land on Android's Usage access list. Find Taper and turn "
+          'the switch on, then come back here.',
+          style: context.textTheme.bodySmall?.copyWith(
+            color: context.colorScheme.onSurface.withValues(alpha: 0.6),
+          ),
+        ),
+        const SizedBox(height: AppSpacing.lg),
+        FilledButton(
+          onPressed: checking ? null : onGrant,
+          style: FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+          ),
+          child: checking
+              ? const SizedBox(
+                  height: 18,
+                  width: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Open Settings'),
+        ),
+        TextButton(
+          onPressed: onSkip,
+          child: const Text('Skip — I will log it myself'),
+        ),
+      ],
+    );
+  }
+}
+
+/// The moment that sells the app: their own number, measured.
+class _BaselinePage extends StatelessWidget {
+  const _BaselinePage({
+    required this.measured,
+    required this.estimated,
+    required this.onEstimateChanged,
+    required this.onNext,
+  });
+
+  final int? measured;
+  final int estimated;
+  final ValueChanged<int> onEstimateChanged;
+  final VoidCallback onNext;
+
+  @override
+  Widget build(BuildContext context) {
+    if (measured != null) {
+      final perYear = (measured! * 365) / (60 * 24);
+
+      return _Page(
+        children: [
+          const SizedBox(height: AppSpacing.xl),
+          const _Title('Here is your actual number'),
           const SizedBox(height: AppSpacing.lg),
-          TextField(
-            onChanged: onChanged,
-            decoration: InputDecoration(
-              hintText: category == GoalCategory.screenTime
-                  ? 'e.g. Limit phone to 2 hours'
-                  : 'e.g. ${suggestions.isNotEmpty ? suggestions.first : "Your goal"}',
-              prefixIcon: const Icon(Icons.flag_outlined),
+          Center(
+            child: Column(
+              children: [
+                Text(
+                  AppUtils.formatMinutes(measured!),
+                  style: context.textTheme.displayMedium?.copyWith(
+                    fontWeight: FontWeight.bold,
+                    color: AppColors.primary,
+                  ),
+                ),
+                Text(
+                  'a day, on average',
+                  style: context.textTheme.bodyMedium?.copyWith(
+                    color:
+                        context.colorScheme.onSurface.withValues(alpha: 0.7),
+                  ),
+                ),
+              ],
             ),
+          ).animate().fadeIn(duration: 500.ms).scale(begin: const Offset(0.9, 0.9)),
+          const SizedBox(height: AppSpacing.lg),
+          _Body(
+            'At this rate that is ${perYear.toStringAsFixed(0)} days a year. '
+            'This is your baseline — everything from here is measured against '
+            'it, and nothing about it is a failure. It is just where you '
+            'start.',
           ),
-          if (suggestions.isNotEmpty) ...[
-            const SizedBox(height: AppSpacing.lg),
-            Text('Ideas', style: Theme.of(context).textTheme.labelLarge),
-            const SizedBox(height: AppSpacing.sm),
-            Wrap(
-              spacing: AppSpacing.sm,
-              runSpacing: AppSpacing.sm,
-              children: suggestions.map((s) {
-                return FilterChip(
-                  label: Text(s),
-                  selected: value == s,
-                  onSelected: (_) => onChanged(s),
-                );
-              }).toList(),
+          const SizedBox(height: AppSpacing.xl),
+          FilledButton(
+            onPressed: onNext,
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(vertical: 16),
             ),
-          ],
+            child: const Text('Continue'),
+          ),
         ],
-      ),
-    );
-  }
-}
+      );
+    }
 
-class _DeadlineStep extends StatelessWidget {
-  const _DeadlineStep({
-    required this.selected,
-    required this.customDays,
-    required this.onSelected,
-    required this.onCustomDays,
-  });
-
-  final GoalDeadline? selected;
-  final int? customDays;
-  final ValueChanged<GoalDeadline> onSelected;
-  final ValueChanged<int> onCustomDays;
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView(
+    return _Page(
       children: [
-        ...GoalDeadline.values.map((d) => _OptionTile(
-              label: d.label,
-              selected: selected == d,
-              onTap: () => onSelected(d),
-            )),
-        if (selected == GoalDeadline.custom) ...[
-          const SizedBox(height: AppSpacing.md),
-          TextField(
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-              hintText: 'Number of days',
-              suffixText: 'days',
+        const SizedBox(height: AppSpacing.xl),
+        const _Title('Roughly how long are you on your phone?'),
+        const SizedBox(height: AppSpacing.md),
+        const _Body(
+          'A guess is fine. We will replace it with the real figure once '
+          'there are a few days of data.',
+        ),
+        const SizedBox(height: AppSpacing.xl),
+        Center(
+          child: Text(
+            AppUtils.formatMinutes(estimated),
+            style: context.textTheme.displaySmall?.copyWith(
+              fontWeight: FontWeight.bold,
+              color: AppColors.primary,
             ),
-            onChanged: (v) => onCustomDays(int.tryParse(v) ?? 0),
           ),
-        ],
+        ),
+        Slider(
+          value: estimated.toDouble(),
+          min: 60,
+          max: 720,
+          divisions: 44,
+          onChanged: (v) => onEstimateChanged(v.round()),
+        ),
+        const SizedBox(height: AppSpacing.xl),
+        FilledButton(
+          onPressed: onNext,
+          style: FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+          ),
+          child: const Text('Continue'),
+        ),
       ],
     );
   }
 }
 
-class _SkillLevelStep extends StatelessWidget {
-  const _SkillLevelStep({required this.selected, required this.onSelected});
-
-  final SkillLevel? selected;
-  final ValueChanged<SkillLevel> onSelected;
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView(
-      children: SkillLevel.values
-          .map((s) => _OptionTile(
-                label: s.label,
-                selected: selected == s,
-                onTap: () => onSelected(s),
-              ))
-          .toList(),
-    );
-  }
-}
-
-class _DailyHoursStep extends StatelessWidget {
-  const _DailyHoursStep({
+class _ReasonPage extends StatelessWidget {
+  const _ReasonPage({
     required this.selected,
-    required this.customHours,
+    required this.detailController,
     required this.onSelected,
-    required this.onCustomHours,
+    required this.onNext,
   });
 
-  final DailyHours? selected;
-  final double? customHours;
-  final ValueChanged<DailyHours> onSelected;
-  final ValueChanged<double> onCustomHours;
+  final ReductionReason selected;
+  final TextEditingController detailController;
+  final ValueChanged<ReductionReason> onSelected;
+  final VoidCallback onNext;
 
   @override
   Widget build(BuildContext context) {
-    return ListView(
+    return _Page(
       children: [
-        ...DailyHours.values.map((h) => _OptionTile(
-              label: h.label,
-              selected: selected == h,
-              onTap: () => onSelected(h),
-            )),
-        if (selected == DailyHours.custom) ...[
-          const SizedBox(height: AppSpacing.md),
-          TextField(
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: const InputDecoration(
-              hintText: 'Hours per day',
-              suffixText: 'hrs',
+        const SizedBox(height: AppSpacing.xl),
+        const _Title('What do you want the time for?'),
+        const SizedBox(height: AppSpacing.md),
+        const _Body(
+          'We will put this in front of you on the days you are drifting. It '
+          'works better than a number does.',
+        ),
+        const SizedBox(height: AppSpacing.lg),
+        for (final reason in ReductionReason.values)
+          Padding(
+            padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(16),
+              onTap: () => onSelected(reason),
+              child: Container(
+                padding: const EdgeInsets.all(AppSpacing.md),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: selected == reason
+                        ? AppColors.primary
+                        : context.colorScheme.onSurface.withValues(alpha: 0.12),
+                    width: selected == reason ? 2 : 1,
+                  ),
+                  color: selected == reason
+                      ? AppColors.primary.withValues(alpha: 0.06)
+                      : null,
+                ),
+                child: Row(
+                  children: [
+                    Text(reason.icon, style: const TextStyle(fontSize: 20)),
+                    const SizedBox(width: AppSpacing.md),
+                    Expanded(
+                      child: Text(
+                        reason.label,
+                        style: context.textTheme.bodyLarge,
+                      ),
+                    ),
+                    if (selected == reason)
+                      const Icon(Icons.check_circle,
+                          color: AppColors.primary, size: 20),
+                  ],
+                ),
+              ),
             ),
-            onChanged: (v) => onCustomHours(double.tryParse(v) ?? 0),
           ),
-        ],
+        const SizedBox(height: AppSpacing.md),
+        TextField(
+          controller: detailController,
+          maxLength: 90,
+          decoration: const InputDecoration(
+            labelText: 'In your own words (optional)',
+            hintText: 'e.g. read to my kid at bedtime',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        FilledButton(
+          onPressed: onNext,
+          style: FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+          ),
+          child: const Text('Continue'),
+        ),
+        const SizedBox(height: AppSpacing.lg),
       ],
     );
   }
 }
 
-class _MotivationStep extends StatelessWidget {
-  const _MotivationStep({required this.value, required this.onChanged});
-
-  final String value;
-  final ValueChanged<String> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return TextField(
-      onChanged: onChanged,
-      maxLines: 6,
-      decoration: const InputDecoration(
-        hintText:
-            'I want to transform my life because...\n\nThis will be shown to you on tough days.',
-        alignLabelWithHint: true,
-      ),
-    );
-  }
-}
-
-class _OptionTile extends StatelessWidget {
-  const _OptionTile({
-    required this.label,
-    required this.selected,
-    required this.onTap,
+class _PlanPage extends StatelessWidget {
+  const _PlanPage({
+    required this.baseline,
+    required this.goalMinutes,
+    required this.pace,
+    required this.saving,
+    required this.onGoalChanged,
+    required this.onPaceChanged,
+    required this.onFinish,
   });
 
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
+  final int baseline;
+  final int goalMinutes;
+  final TaperPace pace;
+  final bool saving;
+  final ValueChanged<int> onGoalChanged;
+  final ValueChanged<TaperPace> onPaceChanged;
+  final VoidCallback onFinish;
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      margin: const EdgeInsets.only(bottom: AppSpacing.sm),
-      child: ListTile(
-        title: Text(label),
-        trailing: selected
-            ? Icon(Icons.check_circle, color: context.colorScheme.primary)
-            : const Icon(Icons.circle_outlined),
-        onTap: onTap,
-        shape: RoundedRectangleBorder(borderRadius: AppRadius.card),
-      ),
+    final preview = TaperPlan(
+      baselineMinutes: baseline,
+      goalMinutes: math.min(goalMinutes, baseline),
+      pace: pace,
+    );
+
+    final firstTarget = preview.targetForStep(1);
+    final weeks = preview.estimatedWeeksRemaining;
+
+    return _Page(
+      children: [
+        const SizedBox(height: AppSpacing.lg),
+        const _Title('Where should this end up?'),
+        const SizedBox(height: AppSpacing.md),
+        Center(
+          child: Text(
+            AppUtils.formatMinutes(goalMinutes),
+            style: context.textTheme.displaySmall?.copyWith(
+              fontWeight: FontWeight.bold,
+              color: AppColors.success,
+            ),
+          ),
+        ),
+        Slider(
+          value: goalMinutes.toDouble().clamp(30, 480),
+          min: 30,
+          max: 480,
+          divisions: 30,
+          onChanged: (v) => onGoalChanged(v.round()),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        Text(
+          'How fast?',
+          style: context.textTheme.titleSmall
+              ?.copyWith(fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: AppSpacing.sm),
+        RadioGroup<TaperPace>(
+          groupValue: pace,
+          onChanged: (v) => v == null ? null : onPaceChanged(v),
+          child: Column(
+            children: [
+              for (final option in TaperPace.values)
+                RadioListTile<TaperPace>(
+                  value: option,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    '${option.label} — ${option.percentPerWeek}% a week',
+                  ),
+                  subtitle: Text(option.description),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        Card(
+          color: AppColors.primary.withValues(alpha: 0.08),
+          child: Padding(
+            padding: const EdgeInsets.all(AppSpacing.md),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'What that looks like',
+                  style: context.textTheme.bodyMedium
+                      ?.copyWith(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: AppSpacing.sm),
+                Text(
+                  firstTarget == null
+                      ? 'Your first target arrives once we have measured you.'
+                      : 'Week one asks for '
+                          '${AppUtils.formatMinutes(firstTarget)} a day — '
+                          '${AppUtils.formatMinutes(baseline - firstTarget)} '
+                          'less than you do now. Reaching '
+                          '${AppUtils.formatMinutes(math.min(goalMinutes, baseline))} '
+                          'takes about $weeks weeks.',
+                  style: context.textTheme.bodySmall?.copyWith(height: 1.45),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: AppSpacing.lg),
+        FilledButton(
+          onPressed: saving ? null : onFinish,
+          style: FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+          ),
+          child: saving
+              ? const SizedBox(
+                  height: 18,
+                  width: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Start'),
+        ),
+        const SizedBox(height: AppSpacing.lg),
+      ],
     );
   }
 }

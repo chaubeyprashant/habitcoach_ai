@@ -2,15 +2,15 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 
 import '../../core/utils/app_logger.dart';
-import '../../models/accountability.dart';
-import '../../models/goal.dart';
-import '../../models/habit.dart';
-import '../../models/scheduled_task.dart';
 import '../../models/screen_time.dart';
+import '../../models/session.dart';
 import '../../models/user_profile.dart';
 import 'firebase_service.dart';
 
-/// Firestore persistence for authenticated user data.
+/// Firestore persistence for signed-in users.
+///
+/// Cloud storage is a backup, not the source of truth — everything works
+/// offline and this layer is best-effort on top.
 class FirestoreService {
   FirestoreService({
     FirebaseFirestore? firestore,
@@ -21,6 +21,10 @@ class FirestoreService {
   final FirebaseFirestore _firestore;
   final FirebaseAuth _auth;
 
+  /// Usage history is capped on the way to Firestore. A document has a 1MB
+  /// ceiling and a year of per-app breakdowns would blow through it.
+  static const int _syncedHistoryDays = 90;
+
   bool get isAvailable =>
       FirebaseService.instance.isInitialized && _auth.currentUser != null;
 
@@ -29,18 +33,14 @@ class FirestoreService {
   DocumentReference<Map<String, dynamic>> _userDoc(String uid) =>
       _firestore.collection('users').doc(uid);
 
-  CollectionReference<Map<String, dynamic>> _sub(
-    String uid,
-    String collection,
-  ) =>
-      _userDoc(uid).collection(collection);
+  CollectionReference<Map<String, dynamic>> _sub(String uid, String name) =>
+      _userDoc(uid).collection(name);
 
   // ── Profile ──────────────────────────────────────────────────────────────
 
   Future<void> saveUserProfile(UserProfile profile) async {
     if (!isAvailable) return;
-    final uid = userId!;
-    await _userDoc(uid).set(
+    await _userDoc(userId!).set(
       _withTimestamps(profile.toJson()),
       SetOptions(merge: true),
     );
@@ -50,144 +50,84 @@ class FirestoreService {
     if (!isAvailable) return null;
     final snap = await _userDoc(userId!).get();
     if (!snap.exists || snap.data() == null) return null;
-    return UserProfile.fromJson(_fromFirestore(snap.data()!));
+    try {
+      return UserProfile.fromJson(_fromFirestore(snap.data()!));
+    } catch (e) {
+      logError('getUserProfile', e);
+      return null;
+    }
   }
 
-  // ── Roadmap ──────────────────────────────────────────────────────────────
+  // ── Taper plan + usage history ───────────────────────────────────────────
 
-  Future<void> saveRoadmap(Roadmap roadmap) async {
+  Future<void> saveScreenTime({
+    required TaperPlan plan,
+    required List<DayUsage> history,
+  }) async {
     if (!isAvailable) return;
-    await _sub(userId!, 'roadmaps').doc('current').set(
-      _withTimestamps(roadmap.toJson()),
+
+    final recent = history.toList()
+      ..sort((a, b) => b.date.compareTo(a.date));
+
+    await _userDoc(userId!).set(
+      {
+        'taperPlan': plan.toJson(),
+        'usageHistory': recent
+            .take(_syncedHistoryDays)
+            // Per-app breakdowns stay local. They're the most sensitive part
+            // of the dataset and nothing in the cloud needs them.
+            .map((d) => d.copyWith(apps: const []).toJson())
+            .toList(),
+        'updatedAt': FieldValue.serverTimestamp(),
+      },
       SetOptions(merge: true),
     );
   }
 
-  Future<Roadmap?> getRoadmap() async {
-    if (!isAvailable) return null;
-    final snap = await _sub(userId!, 'roadmaps').doc('current').get();
-    if (!snap.exists || snap.data() == null) return null;
-    return Roadmap.fromJson(_fromFirestore(snap.data()!));
-  }
+  Future<({TaperPlan? plan, List<DayUsage> history})> getScreenTime() async {
+    if (!isAvailable) return (plan: null, history: <DayUsage>[]);
 
-  // ── Scheduled tasks ──────────────────────────────────────────────────────
+    final snap = await _userDoc(userId!).get();
+    final data = snap.data();
+    if (data == null) return (plan: null, history: <DayUsage>[]);
 
-  Future<void> saveTasks(List<ScheduledTask> tasks) async {
-    if (!isAvailable) return;
-    final uid = userId!;
-    final batch = _firestore.batch();
-    final col = _sub(uid, 'tasks');
-
-    for (final task in tasks) {
-      final data = _withTimestamps(task.toJson())
-        ..remove('photoPath'); // local-only path
-      batch.set(col.doc(task.id), data, SetOptions(merge: true));
+    TaperPlan? plan;
+    final planData = data['taperPlan'];
+    if (planData is Map) {
+      try {
+        plan = TaperPlan.fromJson(
+          _fromFirestore(Map<String, dynamic>.from(planData)),
+        );
+      } catch (e) {
+        logError('getScreenTime.plan', e);
+      }
     }
-    await batch.commit();
-  }
 
-  Future<void> saveTask(ScheduledTask task) async {
-    await saveTasks([task]);
-  }
-
-  Future<List<ScheduledTask>> getTasks() async {
-    if (!isAvailable) return [];
-    final snap = await _sub(userId!, 'tasks').get();
-    return snap.docs
-        .map((d) => ScheduledTask.fromJson(_fromFirestore(d.data())))
-        .toList();
-  }
-
-  Future<void> deleteTask(String taskId) async {
-    if (!isAvailable) return;
-    await _sub(userId!, 'tasks').doc(taskId).delete();
-  }
-
-  // ── Habits ───────────────────────────────────────────────────────────────
-
-  Future<void> saveHabits(List<Habit> habits) async {
-    if (!isAvailable) return;
-    final uid = userId!;
-    final batch = _firestore.batch();
-    final col = _sub(uid, 'habits');
-    for (final habit in habits) {
-      batch.set(
-        col.doc(habit.id),
-        _withTimestamps(habit.toJson()),
-        SetOptions(merge: true),
-      );
+    final history = <DayUsage>[];
+    final historyData = data['usageHistory'];
+    if (historyData is List) {
+      for (final entry in historyData) {
+        if (entry is! Map) continue;
+        try {
+          history.add(
+            DayUsage.fromJson(_fromFirestore(Map<String, dynamic>.from(entry))),
+          );
+        } catch (e) {
+          continue;
+        }
+      }
     }
-    await batch.commit();
+
+    return (plan: plan, history: history);
   }
 
-  Future<List<Habit>> getHabits() async {
-    if (!isAvailable) return [];
-    final snap = await _sub(userId!, 'habits').get();
-    return snap.docs
-        .map((d) => Habit.fromJson(_fromFirestore(d.data())))
-        .toList();
-  }
+  // ── Phone-free sessions ──────────────────────────────────────────────────
 
-  // ── Accountability ───────────────────────────────────────────────────────
-
-  Future<void> saveAccountabilityRecords(
-    List<AccountabilityRecord> records,
-  ) async {
+  Future<void> savePhoneFreeSessions(List<PhoneFreeSession> sessions) async {
     if (!isAvailable) return;
-    final uid = userId!;
     final batch = _firestore.batch();
-    final col = _sub(uid, 'accountability');
-    for (final record in records) {
-      batch.set(
-        col.doc(record.id),
-        _withTimestamps(record.toJson()),
-        SetOptions(merge: true),
-      );
-    }
-    await batch.commit();
-  }
-
-  Future<List<AccountabilityRecord>> getAccountabilityRecords() async {
-    if (!isAvailable) return [];
-    final snap = await _sub(userId!, 'accountability').get();
-    return snap.docs
-        .map((d) => AccountabilityRecord.fromJson(_fromFirestore(d.data())))
-        .toList();
-  }
-
-  // ── Journal ──────────────────────────────────────────────────────────────
-
-  Future<void> saveJournalEntries(List<JournalEntry> entries) async {
-    if (!isAvailable) return;
-    final uid = userId!;
-    final batch = _firestore.batch();
-    final col = _sub(uid, 'journal');
-    for (final entry in entries) {
-      batch.set(
-        col.doc(entry.id),
-        _withTimestamps(entry.toJson()),
-        SetOptions(merge: true),
-      );
-    }
-    await batch.commit();
-  }
-
-  Future<List<JournalEntry>> getJournalEntries() async {
-    if (!isAvailable) return [];
-    final snap = await _sub(userId!, 'journal').get();
-    return snap.docs
-        .map((d) => JournalEntry.fromJson(_fromFirestore(d.data())))
-        .toList();
-  }
-
-  // ── Focus sessions ───────────────────────────────────────────────────────
-
-  Future<void> saveFocusSessions(List<FocusSession> sessions) async {
-    if (!isAvailable) return;
-    final uid = userId!;
-    final batch = _firestore.batch();
-    final col = _sub(uid, 'focus_sessions');
-    for (final session in sessions) {
+    final col = _sub(userId!, 'phone_free_sessions');
+    for (final session in sessions.take(200)) {
       batch.set(
         col.doc(session.id),
         _withTimestamps(session.toJson()),
@@ -197,58 +137,29 @@ class FirestoreService {
     await batch.commit();
   }
 
-  Future<List<FocusSession>> getFocusSessions() async {
+  Future<List<PhoneFreeSession>> getPhoneFreeSessions() async {
     if (!isAvailable) return [];
-    final snap = await _sub(userId!, 'focus_sessions').get();
+    final snap = await _sub(userId!, 'phone_free_sessions').get();
     return snap.docs
-        .map((d) => FocusSession.fromJson(_fromFirestore(d.data())))
+        .map((d) {
+          try {
+            return PhoneFreeSession.fromJson(_fromFirestore(d.data()));
+          } catch (e) {
+            return null;
+          }
+        })
+        .whereType<PhoneFreeSession>()
         .toList();
   }
 
-  // ── Screen time ──────────────────────────────────────────────────────────
-
-  Future<void> saveScreenTime({
-    required ScreenTimeGoal goal,
-    required List<ScreenTimeLog> logs,
-  }) async {
-    if (!isAvailable) return;
-    await _userDoc(userId!).set(
-      {
-        'screenTimeGoal': goal.toJson(),
-        'screenTimeLogs': logs.map((l) => l.toJson()).toList(),
-        'updatedAt': FieldValue.serverTimestamp(),
-      },
-      SetOptions(merge: true),
-    );
-  }
-
-  Future<({ScreenTimeGoal? goal, List<ScreenTimeLog> logs})> getScreenTime() async {
-    if (!isAvailable) return (goal: null, logs: <ScreenTimeLog>[]);
-    final snap = await _userDoc(userId!).get();
-    final data = snap.data();
-    if (data == null) return (goal: null, logs: <ScreenTimeLog>[]);
-
-    final goalData = data['screenTimeGoal'] as Map<String, dynamic>?;
-    final logsData = data['screenTimeLogs'] as List<dynamic>?;
-
-    return (
-      goal: goalData != null
-          ? ScreenTimeGoal.fromJson(_fromFirestore(goalData))
-          : null,
-      logs: logsData
-              ?.map((l) =>
-                  ScreenTimeLog.fromJson(_fromFirestore(l as Map<String, dynamic>)))
-              .toList() ??
-          [],
-    );
-  }
-
-  // ── Delete all user data ─────────────────────────────────────────────────
+  // ── Deletion ─────────────────────────────────────────────────────────────
 
   Future<void> deleteAllUserData() async {
     if (!isAvailable) return;
     final uid = userId!;
-    final collections = [
+    // v1 collections are included so an upgrading user's old data goes too.
+    const collections = [
+      'phone_free_sessions',
       'roadmaps',
       'tasks',
       'habits',
@@ -278,10 +189,7 @@ class FirestoreService {
   // ── Helpers ──────────────────────────────────────────────────────────────
 
   Map<String, dynamic> _withTimestamps(Map<String, dynamic> data) {
-    return {
-      ...data,
-      'updatedAt': FieldValue.serverTimestamp(),
-    };
+    return {...data, 'updatedAt': FieldValue.serverTimestamp()};
   }
 
   Map<String, dynamic> _fromFirestore(Map<String, dynamic> data) {

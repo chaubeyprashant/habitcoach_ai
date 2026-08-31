@@ -75,7 +75,7 @@ class SignUpScreen extends HookConsumerWidget {
         children: [
           const AuthHeader(
             title: 'Create account',
-            subtitle: 'Start building habits with your AI coach',
+            subtitle: 'So your plan survives a new phone',
           ),
           if (!firebaseReady) ...[
             Card(

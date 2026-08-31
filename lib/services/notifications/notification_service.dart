@@ -3,10 +3,13 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 
-import '../../models/scheduled_task.dart';
-import '../storage/hive_service.dart';
+import '../../models/screen_time.dart';
+import '../../core/utils/app_utils.dart';
 
-/// Local notification service for task reminders and missed-task call alerts.
+/// Local notifications: the target nudges and the evening recap.
+///
+/// Deliberately quiet. An app about using your phone less should not be a
+/// major source of reasons to pick your phone up.
 class NotificationService {
   NotificationService._();
   static final NotificationService instance = NotificationService._();
@@ -14,15 +17,20 @@ class NotificationService {
   final _plugin = FlutterLocalNotificationsPlugin();
   bool _initialized = false;
 
-  static const _taskChannelId = 'task_reminders';
-  static const _missedCallChannelId = 'missed_task_calls';
+  static const _nudgeChannelId = 'screen_time_nudges';
+  static const _recapChannelId = 'daily_recap';
+  static const _sessionChannelId = 'phone_free_sessions';
+
+  static const _recapNotificationId = 9001;
+  static const _sessionNotificationId = 9002;
 
   Future<void> init() async {
     if (_initialized) return;
 
     tz.initializeTimeZones();
 
-    const androidSettings = AndroidInitializationSettings('@mipmap/launcher_icon');
+    const androidSettings =
+        AndroidInitializationSettings('@mipmap/launcher_icon');
     const iosSettings = DarwinInitializationSettings(
       requestAlertPermission: true,
       requestBadgePermission: true,
@@ -30,193 +38,173 @@ class NotificationService {
     );
 
     await _plugin.initialize(
-      const InitializationSettings(
-        android: androidSettings,
-        iOS: iosSettings,
-      ),
+      const InitializationSettings(android: androidSettings, iOS: iosSettings),
     );
 
-    final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
-        AndroidFlutterLocalNotificationsPlugin>();
-    await androidPlugin?.requestNotificationsPermission();
+    // Channel creation and permission prompts fail on some OEM builds and in
+    // Play's automated test environment. Guard them so the app still starts.
+    try {
+      final android = _plugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+      await android?.requestNotificationsPermission();
 
-    await androidPlugin?.createNotificationChannel(
-      const AndroidNotificationChannel(
-        _taskChannelId,
-        'Task Reminders',
-        description: 'Reminders for your daily timetable tasks',
-        importance: Importance.high,
-      ),
-    );
+      await android?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _nudgeChannelId,
+          'Screen time nudges',
+          description: 'Tells you when you are close to, or over, your target',
+          importance: Importance.high,
+        ),
+      );
 
-    await androidPlugin?.createNotificationChannel(
-      const AndroidNotificationChannel(
-        _missedCallChannelId,
-        'Missed Task Calls',
-        description: 'Urgent reminder calls when you miss a scheduled task',
-        importance: Importance.max,
-        playSound: true,
-        enableVibration: true,
-      ),
-    );
+      await android?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _recapChannelId,
+          'Daily recap',
+          description: 'One summary each evening of how the day went',
+          importance: Importance.defaultImportance,
+        ),
+      );
+
+      await android?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _sessionChannelId,
+          'Phone-free sessions',
+          description: 'Tells you when a phone-free session is over',
+          importance: Importance.high,
+        ),
+      );
+    } catch (e) {
+      debugPrint('Notification channel setup failed: $e');
+    }
 
     _initialized = true;
   }
 
-  bool get missedTaskCallsEnabled =>
-      HiveService.instance.getMissedTaskCallsEnabled();
-
-  int _notificationId(ScheduledTask task) =>
-      task.notificationId ?? task.id.hashCode.abs() % 100000;
-
-  int _missedCallNotificationId(ScheduledTask task) =>
-      task.missedCallNotificationId ?? (_notificationId(task) + 100000);
-
-  NotificationDetails _taskDetails() => const NotificationDetails(
+  NotificationDetails _details(String channelId, String channelName) =>
+      NotificationDetails(
         android: AndroidNotificationDetails(
-          _taskChannelId,
-          'Task Reminders',
-          channelDescription: 'Reminders for your daily timetable tasks',
+          channelId,
+          channelName,
           importance: Importance.high,
           priority: Priority.high,
         ),
-        iOS: DarwinNotificationDetails(),
+        iOS: const DarwinNotificationDetails(),
       );
 
-  NotificationDetails _missedCallDetails() => NotificationDetails(
-        android: AndroidNotificationDetails(
-          _missedCallChannelId,
-          'Missed Task Calls',
-          channelDescription:
-              'Urgent reminder calls when you miss a scheduled task',
-          importance: Importance.max,
-          priority: Priority.max,
-          category: AndroidNotificationCategory.call,
-          fullScreenIntent: true,
-          playSound: true,
-          enableVibration: true,
-          vibrationPattern: Int64List.fromList([0, 800, 400, 800, 400, 800]),
-          ticker: 'Missed task reminder call',
-        ),
-        iOS: const DarwinNotificationDetails(
-          presentAlert: true,
-          presentBadge: true,
-          presentSound: true,
-          interruptionLevel: InterruptionLevel.timeSensitive,
-        ),
-      );
-
-  Future<int> scheduleTaskReminder(ScheduledTask task) async {
-    if (!task.reminderEnabled) return _notificationId(task);
-
-    final id = _notificationId(task);
-    final scheduled = tz.TZDateTime.from(task.scheduledAt, tz.local);
-
-    if (scheduled.isBefore(tz.TZDateTime.now(tz.local))) {
-      return id;
-    }
-
+  Future<void> _show(
+    int id,
+    String title,
+    String body,
+    String channelId,
+    String channelName,
+  ) async {
     try {
-      await _plugin.zonedSchedule(
-        id,
-        'Time for: ${task.title}',
-        task.canSnapForBonus
-            ? 'Tap to complete. Snap a photo for bonus XP!'
-            : task.description ?? 'Tap to mark this task complete when done',
-        scheduled,
-        _taskDetails(),
-        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-      );
+      await _plugin.show(id, title, body, _details(channelId, channelName));
     } catch (e) {
-      debugPrint('Failed to schedule notification: $e');
-    }
-
-    return id;
-  }
-
-  Future<int> scheduleMissedTaskCall(ScheduledTask task) async {
-    if (!task.reminderEnabled || !missedTaskCallsEnabled) {
-      return _missedCallNotificationId(task);
-    }
-    if (task.status == TaskStatus.verified || task.status == TaskStatus.skipped) {
-      return _missedCallNotificationId(task);
-    }
-
-    final id = _missedCallNotificationId(task);
-    final deadline = tz.TZDateTime.from(task.deadlineAt, tz.local);
-
-    if (deadline.isBefore(tz.TZDateTime.now(tz.local))) {
-      return id;
-    }
-
-    try {
-      await _plugin.zonedSchedule(
-        id,
-        'Missed task: ${task.title}',
-        'You missed this task. Open HabitCoach to complete it now!',
-        deadline,
-        _missedCallDetails(),
-        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-      );
-    } catch (e) {
-      debugPrint('Failed to schedule missed task call: $e');
-    }
-
-    return id;
-  }
-
-  Future<void> scheduleTaskNotifications(ScheduledTask task) async {
-    await scheduleTaskReminder(task);
-    await scheduleMissedTaskCall(task);
-  }
-
-  Future<void> cancelTaskReminder(int notificationId) async {
-    await _plugin.cancel(notificationId);
-  }
-
-  Future<void> cancelMissedTaskCall(int notificationId) async {
-    await _plugin.cancel(notificationId);
-  }
-
-  Future<void> cancelTaskNotifications(ScheduledTask task) async {
-    final reminderId = task.notificationId;
-    if (reminderId != null) {
-      await cancelTaskReminder(reminderId);
-    }
-    final missedCallId = task.missedCallNotificationId;
-    if (missedCallId != null) {
-      await cancelMissedTaskCall(missedCallId);
+      debugPrint('Failed to show notification: $e');
     }
   }
 
-  Future<void> showInstantReminder({
-    required String title,
-    required String body,
+  /// Fired once, when the user crosses their warning threshold.
+  Future<void> showApproachingTarget({
+    required int usedMinutes,
+    required int targetMinutes,
   }) async {
-    await _plugin.show(
-      DateTime.now().millisecondsSinceEpoch % 100000,
-      title,
-      body,
-      _taskDetails(),
+    final left = targetMinutes - usedMinutes;
+    await _show(
+      9010,
+      'Getting close',
+      "${AppUtils.formatMinutes(usedMinutes)} used. "
+          "${AppUtils.formatMinutes(left)} left before you hit today's target.",
+      _nudgeChannelId,
+      'Screen time nudges',
     );
   }
 
-  Future<void> showMissedTaskCall(ScheduledTask task) async {
-    if (!missedTaskCallsEnabled) return;
-
-    await _plugin.show(
-      _missedCallNotificationId(task),
-      'Reminder call: ${task.title}',
-      'You missed this task. Open HabitCoach to complete it now!',
-      _missedCallDetails(),
+  /// Fired once, when the day's target is passed.
+  Future<void> showTargetReached({
+    required int usedMinutes,
+    required int targetMinutes,
+  }) async {
+    await _show(
+      9011,
+      "That's today's target",
+      "${AppUtils.formatMinutes(usedMinutes)} of "
+          "${AppUtils.formatMinutes(targetMinutes)}. "
+          'Anything from here is borrowed against tomorrow.',
+      _nudgeChannelId,
+      'Screen time nudges',
     );
   }
 
-  Future<void> showScreenTimeWarning(int minutesUsed, int limitMinutes) async {
-    await showInstantReminder(
-      title: 'Screen time alert',
-      body:
-          'You\'ve used ${minutesUsed}m of your ${limitMinutes}m daily limit. Take a break!',
+  Future<void> showSessionComplete({
+    required int minutes,
+    required bool stayedOff,
+  }) async {
+    await _show(
+      _sessionNotificationId,
+      stayedOff ? 'Session complete' : 'Session over',
+      stayedOff
+          ? '$minutes phone-free minutes, verified. Nicely done.'
+          : "$minutes minutes done, but the phone came out. Still counts as trying.",
+      _sessionChannelId,
+      'Phone-free sessions',
     );
+  }
+
+  Future<void> showWeeklyStepDown({
+    required int previousTarget,
+    required int newTarget,
+  }) async {
+    await _show(
+      9012,
+      'New week, lower target',
+      'You held ${AppUtils.formatMinutes(previousTarget)}. '
+          'This week it is ${AppUtils.formatMinutes(newTarget)}.',
+      _recapChannelId,
+      'Daily recap',
+    );
+  }
+
+  /// A single repeating evening notification. Rescheduled whenever settings
+  /// change so there's never more than one live.
+  Future<void> scheduleDailyRecap(NudgeSettings settings) async {
+    try {
+      await _plugin.cancel(_recapNotificationId);
+      if (!settings.dailyRecapEnabled) return;
+
+      final now = tz.TZDateTime.now(tz.local);
+      var when = tz.TZDateTime(
+        tz.local,
+        now.year,
+        now.month,
+        now.day,
+        settings.recapHour,
+      );
+      if (!when.isAfter(now)) {
+        when = when.add(const Duration(days: 1));
+      }
+
+      await _plugin.zonedSchedule(
+        _recapNotificationId,
+        'How did today go?',
+        'Open Taper to see where your hours went.',
+        when,
+        _details(_recapChannelId, 'Daily recap'),
+        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        matchDateTimeComponents: DateTimeComponents.time,
+      );
+    } catch (e) {
+      debugPrint('Failed to schedule daily recap: $e');
+    }
+  }
+
+  Future<void> cancelAll() async {
+    try {
+      await _plugin.cancelAll();
+    } catch (e) {
+      debugPrint('Failed to cancel notifications: $e');
+    }
   }
 }
