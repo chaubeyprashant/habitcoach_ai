@@ -97,10 +97,13 @@ jobs:
           EOF
 
       - name: Build App Bundle
+        # Epoch seconds as versionCode: always increasing, and always above
+        # any code already on Play — including epoch-scale codes from manual
+        # uploads, which github.run_number (a small integer) can never beat.
         run: |
           flutter build appbundle \
             --release \
-            --build-number=${{ github.run_number }} \
+            --build-number=$(date +%s) \
             --dart-define-from-file=config/secrets.json
 
       - name: Upload to Google Play
